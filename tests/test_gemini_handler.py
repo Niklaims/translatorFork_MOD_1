@@ -3,7 +3,11 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from gemini_translator.api.errors import RateLimitExceededError, TemporaryRateLimitError
+from gemini_translator.api.errors import (
+    RateLimitExceededError,
+    TemporaryRateLimitError,
+    ValidationFailedError,
+)
 from gemini_translator.api.handlers.gemini import GeminiApiHandler
 
 
@@ -121,6 +125,49 @@ class GeminiHandlerTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.delay_seconds, 20)
         self.assertIn("перегружена", str(raised.exception))
+
+    def test_a_level_the_model_dropped_is_clamped_to_the_nearest_supported(self):
+        handler = _make_handler()
+        handler.worker.model_config = {"thinkingLevel": ["high", "medium", "low"]}
+
+        self.assertEqual(handler._resolve_thinking_level("MINIMAL"), "low")
+        self.assertEqual(handler._resolve_thinking_level("low"), "low")
+
+    def test_an_advertised_level_is_sent_unchanged(self):
+        handler = _make_handler()
+        handler.worker.model_config = {"thinkingLevel": ["high", "medium", "low"]}
+
+        self.assertEqual(handler._resolve_thinking_level("HIGH"), "high")
+
+    def test_a_rejected_thinking_level_is_not_a_missing_model(self):
+        handler = _make_handler()
+        response = SimpleNamespace(
+            status=400,
+            text=lambda: _async_text(json.dumps({
+                "error": {
+                    "message": (
+                        "Thinking level MINIMAL is not supported for this model. "
+                        "Please retry with other thinking level."
+                    ),
+                    "status": "INVALID_ARGUMENT",
+                }
+            })),
+        )
+
+        with self.assertRaises(ValidationFailedError):
+            asyncio.run(handler._handle_error_response(response))
+
+    def test_a_rejected_stream_thinking_level_is_not_a_missing_model(self):
+        handler = _make_handler()
+
+        with self.assertRaises(ValidationFailedError):
+            handler._raise_for_stream_error({
+                "message": (
+                    "Thinking level MINIMAL is not supported for this model. "
+                    "Please retry with other thinking level."
+                ),
+                "status": "INVALID_ARGUMENT",
+            })
 
 
 if __name__ == "__main__":

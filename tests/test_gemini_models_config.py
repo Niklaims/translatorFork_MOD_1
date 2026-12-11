@@ -13,24 +13,34 @@ def test_latest_gemini_flash_models_are_configured():
             "rpm": 5,
             "rpd": 20,
             "max_concurrent_requests": 10,
+            # 3.8 rejects MINIMAL: "Thinking level MINIMAL is not supported
+            # for this model. Please retry with other thinking level."
+            "thinkingLevel": ["high", "medium", "low"],
+            "min_thinking_budget": "low",
         },
         "Gemini 3.7 Flash": {
             "id": "gemini-3.7-flash",
             "rpm": 5,
             "rpd": 20,
             "max_concurrent_requests": 10,
+            "thinkingLevel": ["high", "medium", "low", "minimal"],
+            "min_thinking_budget": "minimal",
         },
         "Gemini 3.6 Flash": {
             "id": "gemini-3.6-flash",
             "rpm": 5,
             "rpd": 20,
             "max_concurrent_requests": 10,
+            "thinkingLevel": ["high", "medium", "low", "minimal"],
+            "min_thinking_budget": "minimal",
         },
         "Gemini 3.5 Flash-Lite": {
             "id": "gemini-3.5-flash-lite",
             "rpm": 15,
             "rpd": 500,
             "max_concurrent_requests": 15,
+            "thinkingLevel": ["high", "medium", "low", "minimal"],
+            "min_thinking_budget": "minimal",
         },
     }
 
@@ -42,5 +52,3 @@ def test_latest_gemini_flash_models_are_configured():
         assert model["context_length"] == 230000
         assert model["max_output_tokens"] == 65536
         assert model["needs_chunking"] is True
-        assert model["thinkingLevel"] == ["high", "medium", "low", "minimal"]
-        assert model["min_thinking_budget"] == "minimal"

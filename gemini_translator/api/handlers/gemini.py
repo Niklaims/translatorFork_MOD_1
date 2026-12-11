@@ -11,6 +11,10 @@ from ..errors import (
 
 GEMINI_KEY_ROTATION_THRESHOLD_SECONDS = 180
 
+# Gemini thinking levels from least to most thinking.  Used to move a level
+# the model does not advertise to the closest one it does.
+_THINKING_LEVEL_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+
 class GeminiApiHandler(BaseApiHandler):
     
     def setup_client(self, client_override=None, proxy_settings=None):
@@ -26,6 +30,39 @@ class GeminiApiHandler(BaseApiHandler):
         
         self._proactive_session_init()
         return True
+
+    def _resolve_thinking_level(self, requested):
+        """Return a level this model advertises, moving unsupported ones up.
+
+        The catalog and the service do not always agree: ``minimal`` was
+        advertised for Gemini 3.8 Flash while the service answered «Thinking
+        level MINIMAL is not supported for this model».  Sending a level the
+        model does not accept turns a translation into a fatal error, so a
+        saved or stale choice is clamped to the nearest supported one.
+        """
+        raw = str(requested or "").strip().lower()
+        if not raw:
+            return None
+        model_config = getattr(self.worker, "model_config", None) or {}
+        supported = [
+            str(level).strip().lower()
+            for level in (model_config.get("thinkingLevel") or [])
+            if str(level).strip()
+        ]
+        if not supported or raw in supported:
+            return raw
+
+        known = [level for level in _THINKING_LEVEL_ORDER if level in supported]
+        if not known:
+            return supported[0]
+        try:
+            wanted = _THINKING_LEVEL_ORDER.index(raw)
+        except ValueError:
+            return known[0]
+        for level in known:
+            if _THINKING_LEVEL_ORDER.index(level) >= wanted:
+                return level
+        return known[-1]
 
     async def call_api(self, prompt, log_prefix, allow_incomplete=False, use_stream=True, debug=False, max_output_tokens=None):
         session = await self._get_or_create_session_internal()
@@ -78,6 +115,8 @@ class GeminiApiHandler(BaseApiHandler):
                 elif isinstance(min_budget_cfg, str):
                     final_level = min_budget_cfg 
 
+                if final_level:
+                    final_level = self._resolve_thinking_level(final_level)
                 if final_level:
                     generation_config_params["thinkingConfig"] = {
                         "thinkingLevel": final_level.upper()
@@ -348,6 +387,11 @@ class GeminiApiHandler(BaseApiHandler):
         if response.status == 400:
             if "user location" in error_str: raise LocationBlockedError("Геоблокировка Gemini (User location is not supported).")
             if "api key" in error_str: raise RateLimitExceededError(f"Невалидный API ключ (400): {self.worker.api_key[-4:]}.")
+            # «Thinking level MINIMAL is not supported for this model» — это
+            # неподдерживаемый уровень, а не отсутствующая модель: иначе одна
+            # настройка мышления останавливала бы всю сессию как фатальная.
+            if "thinking level" in error_str:
+                raise ValidationFailedError(f"Неподдерживаемый уровень мышления: {error_message}")
             if "model" in error_str: raise ModelNotFoundError(f"Модель не найдена или не поддерживается: {error_message}")
             raise ValidationFailedError(f"Ошибка валидации запроса (400): {error_message}")
 
@@ -405,6 +449,14 @@ class GeminiApiHandler(BaseApiHandler):
                 f"Gemini stream: модель временно перегружена. ({error_message[:100]})",
                 delay_seconds=20,
             )
+
+        is_thinking_level_error = (
+            "thinking" in error_str
+            and ("level" in error_str)
+            and ("not supported" in error_str or "unsupported" in error_str)
+        )
+        if is_thinking_level_error:
+            raise ValidationFailedError(f"Неподдерживаемый уровень мышления: {error_message}")
 
         is_model_error = (
             error_status == 'NOT_FOUND'
