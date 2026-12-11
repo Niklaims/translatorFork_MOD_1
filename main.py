@@ -16,6 +16,7 @@ import asyncio
 import sqlite3
 import atexit
 import base64
+import signal
 import threading
 import time
 import importlib
@@ -721,6 +722,29 @@ def _watch_gui_liveness_and_escalate(app, liveness_event, error_message: str, gu
         guard.release()
 
 
+def install_sigint_handler(app) -> bool:
+    """Превращает Ctrl+C в штатное завершение вместо KeyboardInterrupt.
+
+    По умолчанию Python для SIGINT бросает KeyboardInterrupt в произвольной
+    точке главного потока — в том числе внутри обработчиков Qt (например,
+    `eventFilter`). PyQt передаёт такое исключение в sys.excepthook, и
+    пользователь вместо выхода видел диалог «Критическая Ошибка Приложения»
+    (см. traceback: main.py, in eventFilter). Здесь Ctrl+C лишь просит Qt
+    выйти из event loop, после чего отрабатывает обычный путь завершения:
+    остановка OPDS, прокси и движка.
+
+    Обработчик ставится только в главном потоке (требование signal.signal);
+    возвращает True, если установлен.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    try:
+        signal.signal(signal.SIGINT, lambda *_args: app.quit())
+    except (ValueError, OSError, RuntimeError):
+        return False
+    return True
+
+
 def global_excepthook(exc_type, exc_value, exc_tb):
     """
     Обрабатывает все неперехваченные исключения.
@@ -728,6 +752,16 @@ def global_excepthook(exc_type, exc_value, exc_tb):
     Если приложение зависло, пытается грациозно завершить фоновые потоки
     и только потом запускает аварийный режим.
     """
+    if issubclass(exc_type, KeyboardInterrupt):
+        # Ctrl+C — намеренное прерывание пользователем, а не сбой: не пугаем
+        # диалогом «Критическая Ошибка» и не запускаем аварийный просмотрщик,
+        # а аккуратно выходим из event loop (см. install_sigint_handler).
+        print("\n[INFO] Получен Ctrl+C (KeyboardInterrupt). Завершение работы...")
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.quit()
+        return
+
     tb_list = traceback.format_exception(exc_type, exc_value, exc_tb)
     tb_str = "".join(tb_list)
     error_message = (
@@ -1328,6 +1362,7 @@ def bootstrap_application(argv, *, translator_only=False):
     os_patch.PatientLock.register_vip_thread(main_id)
 
     app = ApplicationWithContext(argv)
+    install_sigint_handler(app)
 
     if not translator_only:
         # Health-подтверждение апдейтера: если процесс запущен хелпером

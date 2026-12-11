@@ -28,10 +28,9 @@
         "thinkingLevel": [
           "high",
           "medium",
-          "low",
-          "minimal"
+          "low"
         ],
-        "min_thinking_budget": "minimal"
+        "min_thinking_budget": "low"
       },
       "Gemini 3.7 Flash": {
         "id": "gemini-3.7-flash",

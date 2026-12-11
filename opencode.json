@@ -1,0 +1,20 @@
+{
+  "mcp": {
+    "servers": {
+      "translatorFork": {
+        "type": "local",
+        "command": [
+          "C:\\Users\\Hitech\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+          "-m",
+          "gemini_translator.mcp",
+          "server"
+        ],
+        "environment": {
+          "PYTHONPATH": "C:\\Users\\Hitech\\Documents\\translatorFork_MOD",
+          "PYTHONIOENCODING": "utf-8",
+          "PYTHONUTF8": "1"
+        }
+      }
+    }
+  }
+}
