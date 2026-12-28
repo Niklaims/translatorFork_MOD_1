@@ -14,6 +14,13 @@ class _SwapDialog(QtWidgets.QDialog):
     _collect_previous_translated_chapter_titles = (
         InitialSetupDialog._collect_previous_translated_chapter_titles
     )
+    _chapters_after_previous_translated_titles = (
+        InitialSetupDialog._chapters_after_previous_translated_titles
+    )
+
+    @staticmethod
+    def _read_epub_chapter_titles(*args, **kwargs):
+        return InitialSetupDialog._read_epub_chapter_titles(*args, **kwargs)
 
     def __init__(self, source, folder):
         super().__init__()
@@ -105,3 +112,44 @@ def test_swap_comparison_error_restores_status_and_existing_cursor(swap_dialog, 
     finally:
         while QtWidgets.QApplication.overrideCursor() is not None:
             QtWidgets.QApplication.restoreOverrideCursor()
+
+
+def test_swap_reaches_confirmation_when_previous_batch_is_translated(
+    tmp_path, qtbot, monkeypatch,
+):
+    """Регрессия: сбор названий прошлой переведённой пачки вызывал
+    AttributeError (вызов удалённого EpubHtmlSelectorDialog._extract_h1_title),
+    из-за чего замена исходника обрывалась ещё до анализа совместимости."""
+    old_file = tmp_path / "old.epub"
+    new_file = tmp_path / "new.epub"
+    for path in (old_file, new_file):
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("OEBPS/chapter_1.xhtml", "<html><body><h1>Глава 99</h1></body></html>")
+
+    class _ProjectManager:
+        def get_full_map(self):
+            return {"OEBPS/chapter_1.xhtml": {"_translated_gemini.html": "translated/chapter_1.html"}}
+
+    dialog = _SwapDialog(old_file, tmp_path)
+    qtbot.addWidget(dialog)
+    dialog.html_files = ["OEBPS/chapter_1.xhtml"]
+    dialog.project_manager = _ProjectManager()
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getOpenFileName",
+        lambda *args: (str(new_file), ""),
+    )
+    confirmations = []
+
+    def reject_confirmation(message):
+        confirmations.append(message.text())
+        message.reject()
+        return 0
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "exec", reject_confirmation)
+    try:
+        dialog._on_swap_file_requested()
+        assert len(confirmations) == 1
+        assert "Совпало" in confirmations[0]
+    finally:
+        monkeypatch.undo()
+

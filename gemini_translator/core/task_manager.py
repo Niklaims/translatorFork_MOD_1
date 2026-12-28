@@ -3110,7 +3110,7 @@ class ChapterQueueManager(QObject):
                 if mem_conn: mem_conn.close()
                 self._chancellor_lock.release()
             
-            self._log(f"[DB] 📂 Очередь задач успешно восстановлена из диска.")
+            self._log("[DB] 📂 Очередь задач успешно восстановлена из диска.")
             if rescued_in_progress:
                 self._log(f"[DB] ♻️ Возвращено в очередь зависших задач: {rescued_in_progress}.")
 

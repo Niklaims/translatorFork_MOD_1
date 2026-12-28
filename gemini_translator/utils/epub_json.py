@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import tempfile
 import zipfile
 from json import JSONDecodeError
 
@@ -156,6 +157,27 @@ def _encode_text_content(text, encoding):
         return str(text).encode(DEFAULT_TEXT_ENCODING)
 
 
+_XML_ENCODING_DECL_RE = re.compile(
+    r'(<\?xml[^>]*?\bencoding\s*=\s*["\'])[^"\']*(["\'])',
+    re.IGNORECASE,
+)
+
+
+def _rewrite_xml_encoding_declaration(prefix_html):
+    """Меняет ``encoding=...`` в XML-декларации prefix на UTF-8.
+
+    Когда перевод не влезает в исходную кодировку главы и байты падают на
+    UTF-8, оставшаяся в prefix декларация старой кодировки заставила бы
+    читалку декодировать файл неверно (мохибейк). Возвращает prefix как есть,
+    если декларации нет (HTML5-главы без XML-пролога)."""
+    if not prefix_html:
+        return prefix_html
+    return _XML_ENCODING_DECL_RE.sub(
+        lambda match: f"{match.group(1)}{DEFAULT_TEXT_ENCODING}{match.group(2)}",
+        prefix_html,
+    )
+
+
 def _guess_media_type(path):
     mime_type, _ = mimetypes.guess_type(path)
     return mime_type or "application/octet-stream"
@@ -199,10 +221,34 @@ def _zip_info_to_metadata(info):
     }
 
 
+def _normalize_zip_date_time(raw):
+    """Приводит date_time к валидному кортежу (Y,M,D,h,m,s).
+
+    zipfile.writestr бросает ValueError на таймстампах раньше 1980 года —
+    частый случай у EPUB, собранных инструментами со сброшенными/нулевыми
+    датами. Год зажимается в диапазон 1980..2107, остальные поля в свои
+    диапазоны, чтобы пересобранный архив всегда можно было записать.
+    """
+    try:
+        values = list(raw or (1980, 1, 1, 0, 0, 0))
+        while len(values) < 6:
+            values.append(0)
+        values = values[:6]
+        year = max(1980, min(2107, int(values[0])))
+        month = max(1, min(12, int(values[1])))
+        day = max(1, min(31, int(values[2])))
+        hour = max(0, min(23, int(values[3])))
+        minute = max(0, min(59, int(values[4])))
+        second = max(0, min(59, int(values[5])))
+        return (year, month, day, hour, minute, second)
+    except (TypeError, ValueError):
+        return (1980, 1, 1, 0, 0, 0)
+
+
 def _zip_info_from_metadata(metadata):
     zip_info = zipfile.ZipInfo(
         filename=_normalize_zip_path(metadata["path"]),
-        date_time=tuple(metadata.get("date_time", (1980, 1, 1, 0, 0, 0))),
+        date_time=_normalize_zip_date_time(metadata.get("date_time")),
     )
     zip_info.compress_type = metadata.get("compress_type", zipfile.ZIP_DEFLATED)
     zip_info.comment = base64.b64decode(metadata.get("comment_b64", "") or "")
@@ -1350,32 +1396,65 @@ def epub_to_json_model(epub_path):
 
 
 def json_model_to_epub(book_model, output_path):
-    with zipfile.ZipFile(output_path, "w") as output_zip:
-        for entry in book_model.get("entries", []):
-            metadata = entry.get("zip_metadata", {})
-            zip_info = _zip_info_from_metadata(metadata)
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    # Пишем во временный файл и атомарно заменяем выходной: при ошибке в
+    # середине записи существующий .epub не остаётся обрезанным/битым.
+    fd, tmp_path = tempfile.mkstemp(suffix=".epub.tmp", dir=output_dir or ".")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_path, "w") as output_zip:
+            for entry in book_model.get("entries", []):
+                metadata = entry.get("zip_metadata", {})
+                zip_info = _zip_info_from_metadata(metadata)
 
-            if metadata.get("is_dir"):
-                output_zip.writestr(zip_info, b"")
-                continue
+                if metadata.get("is_dir"):
+                    output_zip.writestr(zip_info, b"")
+                    continue
 
-            content_type = entry.get("content_type")
-            if content_type == "document":
-                payload_bytes = _encode_text_content(
-                    render_document_html(entry["document"]),
-                    entry.get("encoding") or entry.get("document", {}).get("source_encoding"),
-                )
-            elif content_type == "text":
-                payload_bytes = _encode_text_content(
-                    entry.get("text", ""),
-                    entry.get("encoding"),
-                )
-            elif content_type == "binary":
-                payload_bytes = base64.b64decode(entry.get("data_b64", "") or "")
-            else:
-                payload_bytes = b""
+                content_type = entry.get("content_type")
+                if content_type == "document":
+                    payload_bytes = _render_document_bytes(entry)
+                elif content_type == "text":
+                    payload_bytes = _encode_text_content(
+                        entry.get("text", ""),
+                        entry.get("encoding"),
+                    )
+                elif content_type == "binary":
+                    payload_bytes = base64.b64decode(entry.get("data_b64", "") or "")
+                else:
+                    payload_bytes = b""
 
-            output_zip.writestr(zip_info, payload_bytes)
+                output_zip.writestr(zip_info, payload_bytes)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _render_document_bytes(entry):
+    """Рендерит документ в байты, разрешая несовместимость кодировок.
+
+    Сначала пробует исходную кодировку главы. Если переведённый текст в неё
+    не помещается (LookupError/UnicodeEncodeError), пишет UTF-8 и
+    переписывает XML-декларацию в prefix — иначе читалка декодировала бы
+    байты в старой кодировке и показала бы мохибейк."""
+    document = entry["document"]
+    encoding = entry.get("encoding") or document.get("source_encoding")
+    rendered = str(render_document_html(document))
+    try:
+        return rendered.encode(_normalize_encoding_name(encoding))
+    except (LookupError, UnicodeEncodeError):
+        document = copy.deepcopy(document)
+        document["prefix_html"] = _rewrite_xml_encoding_declaration(
+            document.get("prefix_html", "")
+        )
+        rendered = str(render_document_html(document))
+        return rendered.encode(DEFAULT_TEXT_ENCODING)
 
 
 def save_json_model(book_model, json_path):

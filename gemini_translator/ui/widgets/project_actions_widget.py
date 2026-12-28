@@ -1,5 +1,31 @@
-from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from pathlib import Path
+
+from PyQt6.QtCore import pyqtSignal, QSize, Qt
+from PyQt6.QtGui import QIcon, QPainter, QPixmap
+from PyQt6.QtSvg import QSvgRenderer
+from PyQt6.QtWidgets import (
+    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+)
+
+from gemini_translator.ui import theme_manager
+
+_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+
+
+def _recolor_svg(svg_path: Path, color: str) -> QIcon:
+    """Загрузить SVG и перекрасить stroke/fill в нужный цвет темы."""
+    try:
+        svg_text = svg_path.read_text(encoding="utf-8")
+        svg_text = svg_text.replace("#6f7b88", color)
+        renderer = QSvgRenderer(svg_text.encode("utf-8"))
+        pixmap = QPixmap(QSize(16, 16))
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        return QIcon(pixmap)
+    except Exception:
+        return QIcon()
 
 
 class ProjectActionsWidget(QWidget):
@@ -44,6 +70,15 @@ class ProjectActionsWidget(QWidget):
         self.build_epub_btn = QPushButton("Собрать EPUB")
         self.build_epub_btn.setObjectName("projectUtilityButton")
         self.build_epub_btn.setToolTip("Открыть сборщик EPUB для текущего проекта.")
+        book_icon = _recolor_svg(_ASSETS_DIR / "book.svg", theme_manager.color("accent"))
+        if not book_icon.isNull():
+            self.build_epub_btn.setIcon(book_icon)
+            self.build_epub_btn.setIconSize(QSize(16, 16))
+            # Текст+иконка должны помещаться всегда, а не сжиматься до обрезания
+            # подписи при нехватке места в нижней панели.
+            self.build_epub_btn.setSizePolicy(
+                QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed
+            )
         self.build_epub_btn.clicked.connect(self.build_epub_requested.emit)
         self.build_epub_btn.setEnabled(False)
 

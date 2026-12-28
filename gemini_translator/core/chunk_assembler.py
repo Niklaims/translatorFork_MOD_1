@@ -387,10 +387,7 @@ class ChunkAssembler(EventBusMixin, QObject):
                 raise RuntimeError(f"Final assembled chapter failed validation: {reason}")
             final_html = validated_html
 
-            if self.settings:
-                if self.settings.get("use_prettify", False):
-                    final_html = prettify_html(final_html)
-            else:
+            if bool((self.settings or {}).get("use_prettify", True)):
                 final_html = prettify_html(final_html)
             
             provider_config = api_config.api_providers().get(provider_id, {})
@@ -460,14 +457,18 @@ class ChunkAssembler(EventBusMixin, QObject):
                     if filtered_chapter_paths and payload[2] not in filtered_chapter_paths:
                         continue
                     total_chunks = int(payload[5])
-                    set_key = (payload[2], total_chunks)
+                    # Ключ набора обязан включать epub_path (payload[1]): без него
+                    # чанки одного имени главы из РАЗНЫХ EPUB (пересобранная книга,
+                    # повторная сессия) группируются вместе и перемешиваются при
+                    # сборке по индексу.
+                    set_key = (payload[1], payload[2], total_chunks)
                     chunks_by_set_and_index[set_key][int(payload[4])].append(
                         {'task_id': row['task_id'], 'payload': payload}
                     )
             except (json.JSONDecodeError, IndexError, TypeError, ValueError):
                 continue
         
-        for (chapter_path, total_chunks_needed), grouped_chunks in chunks_by_set_and_index.items():
+        for (epub_path, chapter_path, total_chunks_needed), grouped_chunks in chunks_by_set_and_index.items():
             if not all(i in grouped_chunks for i in range(total_chunks_needed)):
                 continue
 

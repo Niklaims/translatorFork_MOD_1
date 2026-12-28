@@ -393,7 +393,7 @@ class UniversalWorker(EventBusMixin):
             # Это значит, поток в процессе уничтожения. Просто добиваем его.
             try:
                 self.cancel() 
-            except:
+            except Exception:
                 pass # Если даже cancel не работает, значит всё уже умерло
             return
 
@@ -724,7 +724,7 @@ class UniversalWorker(EventBusMixin):
             if not keys_map.get(self.worker_id) == self.api_key:
                 self.initiate_graceful_shutdown()
                 return True
-        except:
+        except Exception:
             pass
         
         return True
@@ -958,5 +958,5 @@ class UniversalWorker(EventBusMixin):
         
         try:
             self.task_manager.rescue_task_by_worker_id(self.worker_id)
-        except:
+        except Exception:
             pass

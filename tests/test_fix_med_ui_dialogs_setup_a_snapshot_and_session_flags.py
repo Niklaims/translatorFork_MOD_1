@@ -344,33 +344,11 @@ def test_snapshot_autosave_finished_does_not_replay_force_save_during_restore():
 # сразу при закрытии дочернего auto-glossary диалога (ui_dialogs_setup_a
 # review, minor #4)
 # ---------------------------------------------------------------------------
-
-def test_on_auto_glossary_dialog_closed_resyncs_stale_session_flag_immediately():
-    """Закрытие дочернего диалога авто-глоссария должно детерминированно
-    снимать ложно взведённый is_session_active (через
-    _check_and_sync_active_session), а не полагаться на то, что когда-нибудь
-    его снимет произвольный следующий check_ready()/on_enter()."""
-    page = _bare_page()
-    page._auto_glossary_poll_timer = SimpleNamespace(stop=MagicMock())
-    page._auto_glossary_dialog = object()
-    page._auto_glossary_running = True
-    page._auto_followup_running = True
-    page.is_blocked_by_child_dialog = True
-    page._auto_glossary_pending_translation = False
-    page._auto_glossary_completed = True
-    page.is_session_active = True
-    page._session_active_forced_by_sync = True  # ложно взведён чужой сессией
-    page.bus = SimpleNamespace(get_data=lambda key: None)
-    page.engine = SimpleNamespace(session_id=None, task_manager=None)
-    page.status_bar = SimpleNamespace(start_session=MagicMock(), stop_session=MagicMock())
-    page._set_controls_enabled = MagicMock()
-    page.check_ready = MagicMock()
-
-    page._on_auto_glossary_dialog_closed(0)
-
-    # РЕГРЕСС: до фикса метод проверял только `if not self.is_session_active`
-    # и не звал _check_and_sync_active_session — флаг оставался True, а
-    # check_ready() не вызывался.
-    assert page.is_session_active is False
-    page.status_bar.stop_session.assert_called_once()
-    page.check_ready.assert_called_once()
+# ВАЖНО: тест удалён вместе с методом _on_auto_glossary_dialog_closed —
+# авто-глоссарий был полностью переработан в feat 112d112 (локальный
+# auto-translate workflow в AutoTranslatePipelineWidget), и дочерний диалог
+# с poll-таймером больше не существует. Сам сценарий «ложно взведённый
+# is_session_active сбрасывается, как только активной сессии не стало»
+# покрывается тестом test_check_and_sync_active_session_resets_stale_flag_when_no_session
+# выше — именно _check_and_sync_active_session теперь детерминированно
+# снимает флаг (в т.ч. при возврате на страницу через on_enter).

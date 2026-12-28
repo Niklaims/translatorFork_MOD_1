@@ -258,20 +258,30 @@ def _escalate_to_emergency_shutdown(app, error_message: str):
     # Сценарий 2: Запускаем "Спасательную шлюпку".
     print("[CRITICAL] Запуск аварийного просмотрщика ошибок...")
     try:
-        import subprocess
-
         encoded_message = base64.b64encode(
             error_message.encode('utf-8')).decode('ascii')
 
-        # Запускаем самих себя со специальным флагом.
-        command = [sys.executable, sys.argv[0],
-                   '--emergency-viewer', encoded_message]
+        # Запускаем самих себя со специальным флагом. В frozen-сборке
+        # PyInstaller sys.executable уже указывает на exe, а sys.argv[0]
+        # содержит тот же путь — передавать его вторым аргументом нельзя,
+        # иначе дочерний процесс увидит sys.argv[1] != '--emergency-viewer'
+        # и запустит обычное приложение вместо аварийного просмотрщика.
+        if getattr(sys, 'frozen', False):
+            command = [sys.executable, '--emergency-viewer', encoded_message]
+        else:
+            command = [
+                sys.executable,
+                sys.argv[0],
+                '--emergency-viewer',
+                encoded_message,
+            ]
 
-        # --- ГЛАВНОЕ ИЗМЕНЕНИЕ ---
-        # Запускаем дочерний процесс в "чистом" системном окружении,
-        # чтобы он не наследовал пути к временной папке умирающего родителя.
-        subprocess.Popen(command, env=os.environ.copy())
-        # --- КОНЕЦ ИЗМЕНЕНИЯ ---
+        # Не наследуем временные каталоги умирающего родителя: без
+        # TEMP/TMP/TMPDIR дочерний процесс выберет системный temp.
+        child_env = os.environ.copy()
+        for temp_var in ("TEMP", "TMP", "TMPDIR"):
+            child_env.pop(temp_var, None)
+        subprocess.Popen(command, env=child_env)
 
     except Exception as e:
         print(
@@ -326,6 +336,25 @@ def install_sigint_handler(app) -> bool:
         signal.signal(signal.SIGINT, lambda *_args: app.quit())
     except (ValueError, OSError, RuntimeError):
         return False
+    # Простаивающий Qt event loop не вызывает Python-код, поэтому CPython
+    # может не успеть выполнить обработчик SIGINT до следующего события.
+    # Периодический Python-таймер даёт интерпретатору шанс проверить
+    # отложенный сигнал (стандартный приём для PyQt).
+    qobject_cls = getattr(QtCore, "QObject", None)
+    qtimer_cls = getattr(QtCore, "QTimer", None)
+    if (
+        qobject_cls is not None
+        and qtimer_cls is not None
+        and isinstance(app, qobject_cls)
+    ):
+        try:
+            sigint_pump = qtimer_cls(app)
+            sigint_pump.setInterval(200)
+            sigint_pump.timeout.connect(lambda: None)
+            sigint_pump.start()
+            app._sigint_pump_timer = sigint_pump
+        except Exception:
+            pass
     return True
 
 
@@ -534,13 +563,45 @@ class _KeysSnapshotDict(dict):
             return dict.copy(self)
 
 
+class _QueuedCallbackRelay(QtCore.QObject):
+    """Доставляет Python-callback в поток-получатель через очередь Qt.
+
+    Fallback для случая, когда QMetaObject.invokeMethod не может вызвать
+    метод получателя: PyQt6 так умеет вызывать только настоящие слоты
+    (@pyqtSlot), а topic-подписчики часто оформлены обычными методами.
+    Relay создаётся в вызывающем потоке, переносится в поток-получатель и
+    получает сигнал через QueuedConnection — слот _run выполняется уже в
+    потоке-получателе.
+    """
+
+    _dispatch_requested = QtCore.pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._dispatch_requested.connect(
+            self._run, QtCore.Qt.ConnectionType.QueuedConnection
+        )
+
+    def dispatch(self, payload):
+        self._dispatch_requested.emit(payload)
+
+    @QtCore.pyqtSlot(object)
+    def _run(self, payload):
+        callback, event, event_name, error_handler, release = payload
+        try:
+            callback(event)
+        except Exception as exc:
+            error_handler(event_name, callback, exc)
+        finally:
+            if release is not None:
+                release()
+            self.deleteLater()
+
+
 class EventBus(QtCore.QObject):
-    import threading
     event_posted = QtCore.pyqtSignal(dict)
     data_changed = QtCore.pyqtSignal(str)
     _queued_log_events_ready = QtCore.pyqtSignal()
-    _lock = threading.Lock()
-    _data_store = _KeysSnapshotDict(_lock)
 
     # Worker pools can produce log messages much faster than the GUI event loop
     # can consume individual queued Qt signals.  Keep that traffic bounded and
@@ -548,18 +609,26 @@ class EventBus(QtCore.QObject):
     LOG_EVENT_BATCH_SIZE = 100
     LOG_EVENT_DRAIN_INTERVAL_MS = 16
     MAX_PENDING_LOG_EVENTS = 5000
+    MAX_TOPIC_ERROR_KEYS = 1000
 
     def __init__(self):
         super().__init__()
+        # Хранилище и lock принадлежат экземпляру шины, а не классу: иначе
+        # пересозданный EventBus в том же процессе наследует флаги
+        # (managed_session_active_*, current_active_session и т.п.) старой
+        # шины, а has_managed_session_active может вернуть устаревшее True.
+        self._lock = threading.Lock()
+        self._data_store = _KeysSnapshotDict(self._lock)
         self._topic_subscribers = {}
-        self._topic_lock = self.threading.Lock()
+        self._topic_lock = threading.Lock()
         # Счётчик повторных сбоев одного и того же подписчика на одном и том
         # же событии — чтобы не заваливать GUI-поток полными traceback'ами
         # на каждый вызов, если подписчик падает стабильно на частом событии
         # (см. EventBus._log_topic_subscriber_error).
         self._topic_error_counts = {}
         self._pending_log_events = deque()
-        self._pending_log_lock = self.threading.Lock()
+        self._pending_log_lock = threading.Lock()
+        self._pending_thread_relays = {}
         self._log_drain_scheduled = False
         self._dropped_log_events = 0
         self.event_posted.connect(self._dispatch_to_topics)
@@ -625,7 +694,7 @@ class EventBus(QtCore.QObject):
                 dead_callbacks.append(callback)
                 continue
             try:
-                self._dispatch_callback(callback, event)
+                self._dispatch_callback(callback, event, event_name)
             except Exception as exc:
                 # Раньше сбой подписчика исчезал бесследно (bare except: pass),
                 # что маскировало реальные проблемы синхронизации UI/очереди
@@ -654,6 +723,13 @@ class EventBus(QtCore.QObject):
         )
         error_key = (event_name, callback_desc, type(exc).__name__)
         with self._topic_lock:
+            if (
+                error_key not in self._topic_error_counts
+                and len(self._topic_error_counts) >= self.MAX_TOPIC_ERROR_KEYS
+            ):
+                self._topic_error_counts.pop(
+                    next(iter(self._topic_error_counts)), None
+                )
             count = self._topic_error_counts.get(error_key, 0) + 1
             self._topic_error_counts[error_key] = count
         if count == 1:
@@ -679,7 +755,36 @@ class EventBus(QtCore.QObject):
         except Exception:
             return False
 
-    def _dispatch_callback(self, callback, event: dict):
+    def _delay_callback_to_thread(
+        self, target_thread, callback, event: dict, event_name: str = ""
+    ) -> bool:
+        """Ставит вызов callback в очередь потока target_thread.
+
+        Нужен, когда метод получателя не зарегистрирован как Qt-слот и
+        invokeMethod не может доставить событие (см. _dispatch_callback).
+        """
+        relay = _QueuedCallbackRelay()
+        token = id(relay)
+        try:
+            relay.moveToThread(target_thread)
+            self._pending_thread_relays[token] = relay
+            relay.dispatch((
+                callback,
+                event,
+                event_name,
+                self._log_topic_subscriber_error,
+                lambda tok=token: self._pending_thread_relays.pop(tok, None),
+            ))
+            return True
+        except (RuntimeError, TypeError) as exc:
+            self._pending_thread_relays.pop(token, None)
+            print(
+                "[EventBus WARN] Не удалось поставить событие в очередь "
+                f"потока-получателя: {exc}"
+            )
+            return False
+
+    def _dispatch_callback(self, callback, event: dict, event_name: str = ""):
         receiver = getattr(callback, "__self__", None)
         method_name = getattr(callback, "__name__", "")
         if (
@@ -688,15 +793,23 @@ class EventBus(QtCore.QObject):
             and receiver.thread() is not QtCore.QThread.currentThread()
         ):
             try:
-                QtCore.QMetaObject.invokeMethod(
+                invoked = QtCore.QMetaObject.invokeMethod(
                     receiver,
                     method_name,
                     QtCore.Qt.ConnectionType.QueuedConnection,
                     QtCore.Q_ARG(dict, event),
                 )
-                return
+                if invoked:
+                    return
             except (RuntimeError, TypeError):
                 pass
+            # Метод не является @pyqtSlot(dict): invokeMethod не сработал.
+            # Нельзя вызывать его напрямую здесь — это поток-эмиттер, а не
+            # поток получателя. Доставляем через relay в поток получателя.
+            if self._delay_callback_to_thread(
+                receiver.thread(), callback, event, event_name
+            ):
+                return
 
         callback(event)
 
@@ -815,28 +928,34 @@ class EventBus(QtCore.QObject):
         ChapterQueueManager.has_pending_tasks (task_manager.py), а также в
         TranslationEngine.is_managed_mode/_end_session (translation_engine.py,
         эти два места не переведены на этот метод — вне области правки).
-        Не берём self._lock напрямую: .keys() у _data_store уже сам
-        атомарен под тем же локом (см. _KeysSnapshotDict), а повторный
-        захват self._lock здесь был бы deadlock'ом (Lock нерекурсивный).
+        Чтение идёт одним захватом self._lock через базовый dict.items(),
+        чтобы не вызывать переопределённые методы _KeysSnapshotDict
+        (которые берут тот же нерекурсивный lock) и не видеть частичные
+        изменения между снимком ключей и чтением значения.
         """
-        for key in self._data_store.keys():
-            if key.startswith(prefix) and self.get_data(key) is True:
-                return True
+        with self._lock:
+            for key, value in dict.items(self._data_store):
+                if key.startswith(prefix) and value is True:
+                    return True
         return False
 
     def clear_managed_session_flags(self, prefix: str = "managed_session_active_") -> int:
         """Снимает все флаги управляемой сессии (парный мутатор к
-        has_managed_session_active), возвращает число удалённых ключей.
+        has_managed_session_active), возвращает число реально удалённых ключей.
 
         Раньше TranslationEngine._end_session сканировал _data_store по тому
         же литералу префикса сам; теперь литерал живёт только здесь.
-        Снимок ключей берём до удаления, чтобы не менять словарь во время
-        итерации; сам pop_data — под общим локом.
         """
         removed = 0
-        for key in [k for k in self._data_store.keys() if k.startswith(prefix)]:
-            self.pop_data(key, None)
-            removed += 1
+        with self._lock:
+            keys = [
+                key for key in dict.keys(self._data_store)
+                if key.startswith(prefix)
+            ]
+            for key in keys:
+                if key in self._data_store:
+                    dict.pop(self._data_store, key, None)
+                    removed += 1
         return removed
 
 
@@ -865,7 +984,8 @@ def initialize_global_resources(app: QApplication):
 
     except Exception as e:
         raise RuntimeError(
-            f"КРИТИЧЕСКАЯ ОШИБКА при инициализации глобальных ресурсов: {e}")
+            f"КРИТИЧЕСКАЯ ОШИБКА при инициализации глобальных ресурсов: {e}"
+        ) from e
 
 
 def bootstrap_application(argv):

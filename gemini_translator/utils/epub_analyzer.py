@@ -11,6 +11,7 @@
 # - Broken line breaks (<br> tags)
 # ---------------------------------------------------------------------------
 
+import html
 import os
 import re
 from typing import List, Dict, Any, Optional
@@ -181,12 +182,14 @@ class EpubAnalyzer:
         # Try H1 first
         h1_match = self.RE_H1.search(content_str)
         if h1_match:
-            return re.sub(r'<[^>]+>', '', h1_match.group(1)).strip()
+            text = re.sub(r'<[^>]+>', '', h1_match.group(1))
+            return html.unescape(text).strip()
         
         # Fall back to title
         title_match = self.RE_TITLE.search(content_str)
         if title_match:
-            return re.sub(r'<[^>]+>', '', title_match.group(1)).strip()
+            text = re.sub(r'<[^>]+>', '', title_match.group(1))
+            return html.unescape(text).strip()
         
         return ""
     
@@ -202,31 +205,35 @@ class EpubAnalyzer:
         # всегда и каждая корректно пронумерованная глава ложно считается
         # рассинхронизированной.
         target_str = str(target_number)
+        mismatch_candidate = None
 
         for culture in cultures:
             try:
                 results = recognize_number(header_text, culture)
                 for res in results:
-                    if 'value' in res.resolution:
-                        val = str(res.resolution['value'])
-
-                        # Check if the target number is NOT in the recognized numbers
-                        all_nums = [str(r.resolution['value']) for r in results
-                                   if 'value' in r.resolution]
-
-                        if val != target_str and target_str not in all_nums:
-                            mismatches.append({
-                                'type': 'num_mismatch',
-                                'file': chapter_name,
-                                'old_fragment': res.text,
-                                'new_number': target_number,
-                                'context': header_text
-                            })
-                            return mismatches  # One mismatch per chapter is enough
-                            
+                    resolution = getattr(res, 'resolution', None) or {}
+                    if 'value' not in resolution:
+                        continue
+                    val = str(resolution['value'])
+                    if val == target_str:
+                        return []
+                    if mismatch_candidate is None:
+                        mismatch_candidate = {
+                            'type': 'num_mismatch',
+                            'file': chapter_name,
+                            'old_fragment': res.text,
+                            'new_number': target_number,
+                            'context': header_text
+                        }
             except Exception:
                 continue
-        
+
+        # Ошибка нумерации фиксируется только если НИ ОДНА культура не
+        # распознала ожидаемый номер. Иначе первая культура, вернувшая
+        # постороннее число (например, часть названия), давала ложный
+        # mismatch, даже когда другая культура корректно видела номер главы.
+        if mismatch_candidate is not None:
+            mismatches.append(mismatch_candidate)
         return mismatches
     
     def _collect_tag_stats(self, content_str: str) -> Dict[str, Dict]:

@@ -20,7 +20,6 @@ import math  # <--- ДОБАВЬТЕ ЭТУ СТРОКУ
 import traceback # <--- ДОБАВЬТЕ ЭТУ СТРОКУ
 
 # --- Импорты из PyQt6 ---
-from ..wait_dialogs import show_when_slow
 from PyQt6 import QtWidgets, QtCore, QtGui
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QListWidget, QPushButton, QDialogButtonBox, QLabel,
@@ -49,11 +48,15 @@ from ...utils.epub_tools import (
     get_epub_chapter_order,
     normalize_task_size_unit,
     TASK_SIZE_UNIT_CHARS,
+    # Приватный regex-хелпер (без BS4), как в epub.py: быстрый заголовок
+    # главы для чтения названий прошлой переведённой пачки.
+    _extract_first_epub_heading_text_regex,
 )
+from ...utils.glossary_tools import glossary_entry_key, glossary_list_to_replacer_map
 from ...utils.helpers import TokenCounter, safe_int
 from ...utils.io_utils import atomic_write_json
 from ...utils.language_tools import SmartGlossaryFilter, GlossaryReplacer
-from ...utils.project_migrator import ProjectMigrator
+from ...utils.text import format_duration
 from ...utils.project_manager import TranslationProjectManager
 from ...utils.power_inhibitor import (
     PREVENT_SLEEP_SETTING_KEY,
@@ -61,6 +64,7 @@ from ...utils.power_inhibitor import (
     save_prevent_sleep_setting,
 )
 from ...utils.translated_paths import build_translated_output_path
+from ...utils.translation_versions import VALIDATED_SUFFIX, select_target_translation_version
 
 from ..themes import (
     THEME_SETTINGS_KEY,
@@ -69,6 +73,7 @@ from ..themes import (
     sanitize_theme_colors,
 )
 from gemini_translator.ui import theme_manager
+from ..widgets.proxy_status import render_proxy_status
 from ..widgets import (
     KeyManagementWidget, TranslationOptionsWidget, ModelSettingsWidget,
     ProjectPathsWidget, GlossaryWidget, PresetWidget, ProjectActionsWidget,
@@ -77,9 +82,20 @@ from ..widgets import (
     AIEditingSettingsWidget
 )
 from ..widgets.common_widgets import NoScrollSpinBox
-from .epub import EpubHtmlSelectorDialog, TranslatedChaptersManagerDialog
+from .epub import (
+    EpubHtmlSelectorDialog,
+    TranslatedChaptersManagerDialog,
+    run_project_migrator_sync,
+)
+from ._shared import session_and_tasks
 from .misc import ProjectHistoryDialog, ProjectFolderDialog, GeoBlockDialog
-from .menu_utils import post_session_separator, prompt_return_to_menu, return_to_main_menu
+from .menu_utils import (
+    post_session_separator,
+    prompt_return_to_menu,
+    return_to_main_menu,
+    PageDialogProxyMixin,
+    make_page_delegating_meta,
+)
 from ..shell import ShellPage
 from datetime import datetime
 import time # <-- НОВЫЙ ИМПОРТ
@@ -121,6 +137,26 @@ def _owned_active_keys_by_provider(settings_manager, active_keys_by_provider: di
         print(f"[WARN] Активные ключи не сверены с сохранёнными: {exc}")
         return active_keys_by_provider
     return sanitize_active_keys_by_provider(active_keys_by_provider, key_statuses)
+
+
+# Поля, которые нельзя писать в файлы проекта (project_settings.json,
+# queue_snapshot.db): содержат полные строки API-ключей открытым текстом.
+# Папка проекта — пользовательская рабочая папка с переводами, её делятся/
+# архивируют/кладут в облако. В глобальные настройки приложения (через
+# self.settings_manager, вне папки проекта) эти поля по-прежнему пишутся
+# без изменений.
+_SECRET_UI_SETTINGS_KEYS = ('api_keys', 'active_keys_by_provider')
+
+
+def _strip_secret_key_settings(settings: dict) -> dict:
+    """Возвращает копию ``settings`` без полей с полными API-ключами — для
+    записи в файлы проекта. При восстановлении такого снимка отсутствие
+    'api_keys' не должно трактоваться как «активных ключей нет» (см.
+    InitialSetupPage._apply_full_ui_settings)."""
+    sanitized = dict(settings)
+    for key in _SECRET_UI_SETTINGS_KEYS:
+        sanitized.pop(key, None)
+    return sanitized
 
 
 def load_bool_setting(settings_manager, key: str, default: bool) -> bool:
@@ -243,19 +279,6 @@ def _key_widget_can_start_ai_session(key_widget) -> bool:
     if callable(active_keys_getter):
         return bool(active_keys_getter())
     return False
-
-
-def _format_duration(seconds: float) -> str:
-    """Formats a rough duration estimate for display."""
-    seconds = max(0, int(round(seconds)))
-    hours, remainder = divmod(seconds, 3600)
-    minutes, secs = divmod(remainder, 60)
-
-    if hours:
-        return f"{hours} ч {minutes} мин"
-    if minutes:
-        return f"{minutes} мин {secs} сек"
-    return f"{secs} сек"
 
 
 def _create_tasks_tab_scroll_area(task_management_widget, translation_options_widget):
@@ -463,6 +486,13 @@ class InitialSetupPage(ShellPage):
         self.output_folder = None
         self.project_manager = None
         self.is_session_active = False
+        # True только когда is_session_active был принудительно взведён
+        # _check_and_sync_active_session (ветка «сессия ЕСТЬ, а мы спим»),
+        # а не обычным событием 'session_started'. Нужен, чтобы автосброс
+        # залипшего флага в той же функции не срабатывал в штатном окне
+        # завершения легитимной сессии (движок уже снял active_session,
+        # а _finalize_session_state ещё не доставлен через QueuedConnection).
+        self._session_active_forced_by_sync = False
         self.current_project_folder_loaded = None # <--- ДОБАВЬТЕ ЭТУ СТРОКУ
         self.is_settings_dirty = False
         self.is_glossary_dirty = False
@@ -481,6 +511,11 @@ class InitialSetupPage(ShellPage):
         self._snapshot_restore_in_progress = False
         self._snapshot_prompted_projects = set()
         self._snapshot_save_requested = False
+        # Взводится, когда принудительный (force=True) запрос сохранения снимка
+        # очереди (например, финальный при завершении сессии) пришёл, пока уже
+        # шло фоновое сохранение — иначе он тихо терялся вместе с последними
+        # task_state_changed (см. _on_snapshot_autosave_finished).
+        self._snapshot_force_save_pending = False
         self._base_glossary_prompt_seen_projects = set()
         self._pending_old_project_cleanup_offer = False
         self._returning_to_main_menu = False
@@ -863,6 +898,19 @@ class InitialSetupPage(ShellPage):
 
     def _on_translation_options_changed(self):
         self._mark_settings_as_dirty()
+        if getattr(self, '_snapshot_restore_in_progress', False):
+            # Восстановление снимка очереди само пересобирает список задач
+            # (_on_project_data_changed(rebuild_tasks=False) в _restore_queue_snapshot);
+            # settings_changed, случайно пришедший в этот момент от
+            # translation_options_widget (например, из-за автоматического
+            # снятия batch_checkbox при одной главе), не должен стирать
+            # восстановленные статусы/историю ошибок пересборкой очереди.
+            # Проверка стоит ДО взведения _task_queue_needs_rebuild: иначе
+            # флаг защёлкивается здесь, а следующее нажатие «Старт»
+            # (_ensure_pending_tasks_for_start) увидит его и всё равно
+            # вызовет деструктивный clean_rebuild, стерев восстановленные
+            # статусы/историю ошибок отложенно.
+            return
         self._task_queue_needs_rebuild = True
         if getattr(self, 'is_session_active', False):
             return
@@ -927,7 +975,7 @@ class InitialSetupPage(ShellPage):
 
         current_glossary = self.glossary_widget.get_glossary()
         existing_keys = {
-            str(item.get('original', '')).lower().strip()
+            glossary_entry_key(item)
             for item in current_glossary
             if item.get('original')
         }
@@ -941,7 +989,7 @@ class InitialSetupPage(ShellPage):
             if not original or not rus:
                 continue
 
-            key = original.lower()
+            key = glossary_entry_key({'original': original})
             if key in existing_keys:
                 continue
 
@@ -1005,6 +1053,19 @@ class InitialSetupPage(ShellPage):
         """Обрабатывает несохраненные изменения перед закрытием окна."""
         location_worker = getattr(self, '_project_location_worker', None)
         if location_worker is not None and location_worker.isRunning():
+            return False
+
+        # AutoConsistencyWorker - QThread(parent=self) для фоновой
+        # AI-проверки согласованности. Уход со страницы, пока он работает,
+        # приводит к тому, что NavigationController.pop() удаляет живой
+        # QThread -> qFatal('QThread: Destroyed while thread is still running').
+        consistency_worker = getattr(self, '_auto_consistency_worker', None)
+        if consistency_worker is not None and consistency_worker.isRunning():
+            self._auto_log(
+                "Дождитесь завершения фоновой AI-проверки согласованности "
+                "перед уходом со страницы.",
+                force=True,
+            )
             return False
 
         has_unsaved_settings = self.is_settings_dirty
@@ -1378,6 +1439,10 @@ class InitialSetupPage(ShellPage):
         if not checked and hasattr(self, '_snapshot_save_timer'):
             self._snapshot_save_timer.stop()
             self._snapshot_save_requested = False
+            # Отключение автосохранения снимает и отложенный форс-запрос —
+            # иначе он переживёт выключенный тумблер и сработает позже
+            # вне сессии/по чужому проекту (см. _on_snapshot_autosave_finished).
+            self._snapshot_force_save_pending = False
         self._mark_settings_as_dirty()
 
     def _is_queue_autosave_enabled(self) -> bool:
@@ -1592,19 +1657,13 @@ class InitialSetupPage(ShellPage):
         self.prevent_sleep_checkbox.setChecked(load_prevent_sleep_setting(self.settings_manager))
         layout.addWidget(self.prevent_sleep_checkbox)
 
-        from PyQt6.QtCore import QSettings
+        from gemini_translator.ui.notifications import NotificationManager
         self.cb_notifications = QCheckBox("Звуковые и системные уведомления")
-        settings = QSettings("SiberianTeam", "TranslatorFork")
-        self.cb_notifications.setChecked(settings.value("notifications_enabled", True, type=bool))
-        self.cb_notifications.toggled.connect(self._on_notifications_toggled)
+        self.cb_notifications.setChecked(NotificationManager.is_enabled())
+        self.cb_notifications.toggled.connect(NotificationManager.set_enabled)
         layout.addWidget(self.cb_notifications)
 
         return group
-
-    def _on_notifications_toggled(self, checked):
-        from PyQt6.QtCore import QSettings
-        settings = QSettings("SiberianTeam", "TranslatorFork")
-        settings.setValue("notifications_enabled", checked)
 
     def _refresh_ui_theme_controls(self):
         theme_color_buttons = _instance_attr(self, "theme_color_buttons")
@@ -1745,30 +1804,10 @@ class InitialSetupPage(ShellPage):
         self._apply_ui_theme_colors({}, mark_dirty=True)
 
     def _get_available_session_capacity(self) -> int:
-        provider_id = self.key_management_widget.get_selected_provider()
-        active_sessions = len(self.key_management_widget.get_active_keys())
-        if active_sessions <= 0 and self._can_start_ai_session():
-            return 1
-        if active_sessions <= 0:
-            return 0
-        provider_config = api_config.api_providers().get(provider_id, {})
-        if (
-            not api_config.provider_requires_api_key(provider_id)
-            and api_config.uses_legacy_worker_thread(provider_config)
-            and hasattr(self, 'model_settings_widget')
-        ):
-            try:
-                profile_count = int(
-                    self.model_settings_widget.get_settings().get('browser_profiles_count', 1) or 1
-                )
-            except (TypeError, ValueError):
-                profile_count = 1
-            if profile_count > 1:
-                return max(1, profile_count)
-        provider_limit = api_config.provider_max_instances(provider_id)
-        if provider_limit is None or provider_limit <= 0:
-            provider_limit = active_sessions
-        return min(active_sessions, provider_limit)
+        return session_and_tasks.get_available_session_capacity(
+            self.key_management_widget,
+            getattr(self, 'model_settings_widget', None),
+        )
 
     def _can_start_ai_session(self, key_widget=None) -> bool:
         return _key_widget_can_start_ai_session(key_widget or self.key_management_widget)
@@ -1981,6 +2020,7 @@ class InitialSetupPage(ShellPage):
         # Этот виджет теперь реагирует только на старт и финиш сессии
         if event_name == 'session_started':
             self.is_session_active = True
+            self._session_active_forced_by_sync = False
             # total_tasks теперь обрабатывается в StatusBarWidget
             self._set_controls_enabled(False)
             self._save_snapshot_async(force=True)
@@ -2069,23 +2109,7 @@ class InitialSetupPage(ShellPage):
         if label is None:
             return
 
-        enabled = settings.get('enabled', False)
-        proxy_type = str(settings.get('type', 'SOCKS5'))
-        host = str(settings.get('host') or 'не настроен')
-        port = str(settings.get('port') or '')
-        user = str(settings.get('user') or '')
-
-        if enabled and host != 'не настроен' and port:
-            label.setText(f"Прокси: {proxy_type}://{host}:{port}")
-            tooltip_lines = [f"Тип: {proxy_type}", f"Хост: {host}", f"Порт: {port}"]
-            if user:
-                tooltip_lines.append(f"Пользователь: {user}")
-            label.setToolTip("\n".join(tooltip_lines))
-            label.setStyleSheet(f"color: {theme_manager.color('success')};")
-        else:
-            label.setText("Прокси: выключен")
-            label.setToolTip("Сетевые запросы идут без прокси.")
-            label.setStyleSheet(f"color: {theme_manager.color('text_muted')};")
+        render_proxy_status(label, settings)
 
     def _activate_proxy_from_settings(self):
         if self.proxy_status_label is None:
@@ -2170,7 +2194,7 @@ class InitialSetupPage(ShellPage):
                     except (KeyError, OSError):
                         content = ""
                     if content:
-                        title = EpubHtmlSelectorDialog._extract_h1_title(content)
+                        title = _extract_first_epub_heading_text_regex(content)
                     titles.append(title)
         except (OSError, zipfile.BadZipFile) as exc:
             print(f"[WARN] Не удалось прочитать названия глав из '{epub_path}': {exc}")
@@ -2208,13 +2232,13 @@ class InitialSetupPage(ShellPage):
         if not previous_translated_chapter_titles:
             return list(chapter_paths or [])
         current_titles = cls._read_epub_chapter_titles(epub_path, chapter_paths)
-        cutoff = EpubHtmlSelectorDialog.find_previous_title_cutoff(
+        indices = EpubHtmlSelectorDialog._previous_batch_selection(
             current_titles,
             previous_translated_chapter_titles,
         )
-        if cutoff is None:
+        if indices is None:
             return list(chapter_paths or [])
-        return list(chapter_paths or [])[cutoff + 1:]
+        return [chapter_paths[i] for i in indices]
 
     def _process_selected_file(
         self,
@@ -2997,6 +3021,21 @@ class InitialSetupPage(ShellPage):
         ):
             self._write_snapshot_ui_settings(snapshot_path, self._get_full_ui_settings())
         self._snapshot_autosave_worker = None
+        if self._snapshot_force_save_pending:
+            self._snapshot_force_save_pending = False
+            if self._snapshot_restore_in_progress:
+                # Восстановление снимка уже идёт (например, форс-запрос повис,
+                # пока пользователь успел открыть другой снимок): переигровка
+                # писала бы уже по новому _get_snapshot_path()/task_manager,
+                # вне какой-либо сессии. По аналогии с гейтом в
+                # _schedule_snapshot_save — не переигрываем.
+                return
+            # Пока воркер был занят, пришёл принудительный запрос (например,
+            # финальный снимок при завершении сессии). is_session_active к
+            # этому моменту уже может быть False — это не повод его терять,
+            # поэтому сохраняем немедленно, а не через отложенный таймер.
+            self._save_snapshot_async(force=True)
+            return
         if self._snapshot_save_requested and self.is_session_active and self._is_queue_autosave_enabled():
             self._snapshot_save_timer.start()
 
@@ -3013,6 +3052,8 @@ class InitialSetupPage(ShellPage):
             return
         if self._snapshot_autosave_worker and self._snapshot_autosave_worker.isRunning():
             self._snapshot_save_requested = True
+            if force:
+                self._snapshot_force_save_pending = True
             return
         self._snapshot_save_requested = False
 
@@ -3295,8 +3336,8 @@ class InitialSetupPage(ShellPage):
             "Время и лимиты",
             f"Воркеров: {workers}, эффективный параллелизм: {effective_parallel}",
             f"RPM лимит: {rpm_limit}",
-            f"Технический минимум по RPM: {_format_duration(rpm_floor)}",
-            f"Грубая оценка времени с учетом параллелизма: {_format_duration(rough_duration)}",
+            f"Технический минимум по RPM: {format_duration(rpm_floor)}",
+            f"Грубая оценка времени с учетом параллелизма: {format_duration(rough_duration)}",
             f"Безопасный лимит ответа модели: ~{safe_output_limit:,} токенов".replace(",", " "),
             "",
             "Стоимость",
@@ -3329,24 +3370,9 @@ class InitialSetupPage(ShellPage):
         if not (self.engine and self.engine.task_manager):
             return
 
-        target_method = None
-        args = []
-
-        if action in ['top', 'bottom', 'up', 'down']:
-            target_method = self.engine.task_manager.reorder_tasks
-            args = [action, payload]
-        elif action == 'remove':
-            target_method = self.engine.task_manager.remove_tasks
-            args = [payload]
-        elif action == 'duplicate':
-            target_method = self.engine.task_manager.duplicate_tasks
-            args = [payload]
-        elif action == 'split_batch':
-            target_method = self.engine.task_manager.split_batches_into_chapters
-            args = [payload]
-        elif action == 'reorder_batch_chapters':
-            target_method = self.engine.task_manager.reorder_batch_chapters
-            args = [payload[0], payload[1]]
+        target_method, args = session_and_tasks.resolve_task_action(
+            self.engine.task_manager, action, payload, support_batch_split=True,
+        )
 
         if not target_method:
             return
@@ -3354,12 +3380,7 @@ class InitialSetupPage(ShellPage):
         # --- НОВАЯ ЛОГИКА С QTHREAD ---
         # 1. Блокируем UI, чтобы пользователь не нажал ничего лишнего
         self.task_management_widget.setEnabled(False)
-        status_message = "Обновление списка задач..."
-        if action == 'split_batch':
-            status_message = "Разбиваю пакеты на главы..."
-        elif action == 'reorder_batch_chapters':
-            status_message = "Сохраняю порядок глав в пакете..."
-        self.status_bar.set_permanent_message(status_message)
+        self.status_bar.set_permanent_message(session_and_tasks.task_action_status_message(action))
 
         # 2. Создаем и запускаем "грузчика"
         self.db_worker = TaskDBWorker(target_method, *args)
@@ -3399,31 +3420,32 @@ class InitialSetupPage(ShellPage):
             pass
 
         versions = self.project_manager.get_versions_for_original(chapter_path) or {}
-        candidates = []
-        for suffix, rel_path in versions.items():
-            if suffix == 'filtered' or not rel_path:
-                continue
-
-            full_path = os.path.join(self.project_manager.project_folder, rel_path.replace('/', os.sep))
-            if not os.path.exists(full_path):
-                continue
-
-            try:
-                modified_at = os.path.getmtime(full_path)
-            except OSError:
-                modified_at = 0
-
-            # Если версий несколько, показываем самый недавно измененный файл.
-            # При равном времени предпочитаем готовую версию.
-            priority = 0 if suffix == '_validated.html' else 1
-            candidates.append((-modified_at, priority, full_path, suffix))
-
-        if not candidates:
+        rel_path, is_validated = select_target_translation_version(
+            versions, self.project_manager.project_folder
+        )
+        if not rel_path:
             return None, None
 
-        candidates.sort()
-        _, _, preview_path, preview_suffix = candidates[0]
-        return preview_path, preview_suffix
+        full_path = os.path.join(
+            self.project_manager.project_folder, rel_path.replace('/', os.sep)
+        )
+        if not os.path.exists(full_path):
+            # Файл числится в карте, но отсутствует на диске - предпросмотр пуст.
+            return None, None
+
+        if is_validated:
+            preview_suffix = VALIDATED_SUFFIX
+        else:
+            preview_suffix = next(
+                (
+                    suffix
+                    for suffix, candidate_rel_path in versions.items()
+                    if suffix != VALIDATED_SUFFIX and candidate_rel_path == rel_path
+                ),
+                '',
+            )
+
+        return full_path, preview_suffix
 
     def _open_project_chapter_preview(self, chapter_path: str, preview_path: str, preview_suffix: str):
         with open(preview_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -3522,12 +3544,11 @@ class InitialSetupPage(ShellPage):
             untracked = []
             chapters_to_keep = []
             for chapter_path in chapters_to_filter:
-                base_name = os.path.splitext(os.path.basename(chapter_path))[0]
-                internal_dir = os.path.dirname(chapter_path)
-
                 is_translated = False
                 for suffix in all_possible_suffixes:
-                    full_disk_path = os.path.join(self.project_manager.project_folder, internal_dir, f"{base_name}{suffix}")
+                    full_disk_path = build_translated_output_path(
+                        self.project_manager.project_folder, chapter_path, suffix
+                    )
                     if os.path.exists(full_disk_path):
                         is_translated = True
                         # Проверяем, зарегистрирован ли файл, и добавляем в список, если нет
@@ -3572,12 +3593,7 @@ class InitialSetupPage(ShellPage):
         ordered_unique_chapters = []
         seen_chapters = set()
         for task_id, task_payload in tasks_to_check:
-            chapters_in_task = []
-            task_type = task_payload[0]
-            if task_type in ('epub', 'epub_chunk'):
-                chapters_in_task.append(task_payload[2])
-            elif task_type == 'epub_batch':
-                chapters_in_task.extend(task_payload[2])
+            chapters_in_task = self._extract_chapters_from_payload(task_payload)
 
             for chapter in chapters_in_task:
                 if chapter not in seen_chapters:
@@ -3699,10 +3715,9 @@ class InitialSetupPage(ShellPage):
         Если да, то также проверяет, зарегистрирован ли он, и при необходимости добавляет в список для тихого обновления.
         Возвращает True, если глава считается "готовой", иначе False.
         """
-        base_name = os.path.splitext(os.path.basename(chapter_path))[0]
-        internal_dir = os.path.dirname(chapter_path)
-        validated_filename = f"{base_name}{validated_suffix}"
-        full_disk_path = os.path.join(self.project_manager.project_folder, internal_dir, validated_filename)
+        full_disk_path = build_translated_output_path(
+            self.project_manager.project_folder, chapter_path, validated_suffix
+        )
 
         if os.path.exists(full_disk_path):
             # Файл существует. Проверяем, есть ли он в карте.
@@ -3775,11 +3790,7 @@ class InitialSetupPage(ShellPage):
             task_tuple = task_item.data(QtCore.Qt.ItemDataRole.UserRole)
             selected_tasks.append(task_tuple)
 
-            task_type = task_tuple[1][0]
-            if task_type in ('epub', 'epub_chunk'):
-                chapters_to_process.add(task_tuple[1][2])
-            elif task_type == 'epub_batch':
-                chapters_to_process.update(task_tuple[1][2])
+            chapters_to_process.update(self._extract_chapters_from_payload(task_tuple[1]))
 
         if not chapters_to_process:
             self._show_custom_message("Нечего обрабатывать", "Выбранные задачи не содержат глав.", QMessageBox.Icon.Warning)
@@ -3787,15 +3798,7 @@ class InitialSetupPage(ShellPage):
 
         replacer = None
         if process_with_glossary:
-            full_glossary_data = {}
-            for entry in glossary_list:
-                original = str(entry.get('original') or "").strip()
-                if not original:
-                    continue
-                full_glossary_data[original] = {
-                    'rus': str((entry.get('rus') or entry.get('translation')) or ""),
-                    'note': str(entry.get('note') or "")
-                }
+            full_glossary_data = glossary_list_to_replacer_map(glossary_list)
             if full_glossary_data:
                 replacer = GlossaryReplacer(full_glossary_data)
 
@@ -3840,12 +3843,7 @@ class InitialSetupPage(ShellPage):
                 replacer.cleanup()
 
         for task_tuple in selected_tasks:
-            task_type = task_tuple[1][0]
-            chapters_in_task = []
-            if task_type in ('epub', 'epub_chunk'):
-                chapters_in_task.append(task_tuple[1][2])
-            elif task_type == 'epub_batch':
-                chapters_in_task.extend(task_tuple[1][2])
+            chapters_in_task = self._extract_chapters_from_payload(task_tuple[1])
 
             if all(ch in successfully_processed_chapters for ch in chapters_in_task):
                 self.task_manager.task_done("UI_ACTION", task_tuple)
@@ -3972,41 +3970,39 @@ class InitialSetupPage(ShellPage):
 
             provider_id = settings.get('provider')
             if 'api_keys' in settings:
-                # Глобальный снимок: секретные поля есть, выставляем ключи явно.
-                active_keys = settings.get('api_keys') or []
+                active_keys = settings.get('api_keys', [])
                 if not isinstance(active_keys, (list, tuple, set)):
                     active_keys = []
-                normalized_active_keys = [
-                    key for key in active_keys
-                    if isinstance(key, str) and key.strip()
-                ]
                 if provider_id:
-                    self.key_management_widget.set_active_keys_for_provider(
-                        provider_id, normalized_active_keys
-                    )
-                else:
-                    self.key_management_widget._load_and_refresh_keys()
-            elif provider_id:
-                # Снимок из файла проекта: секретные поля вырезаны намеренно.
-                # Наборы провайдеров уже восстановлены выше, поэтому берём их
-                # как есть и не перезапрашиваем список — иначе устаревший экран
-                # затрёт восстановленный набор пустым.
-                known_keys = sorted(
-                    key
-                    for key in (
-                        self.key_management_widget.current_active_keys_by_provider.get(provider_id)
-                        or ()
-                    )
-                    if isinstance(key, str) and key.strip()
-                )
-                if known_keys or isinstance(settings.get('active_keys_by_provider'), dict):
-                    self.key_management_widget.set_active_keys_for_provider(
-                        provider_id, known_keys
-                    )
+                    self.key_management_widget.set_active_keys_for_provider(provider_id, active_keys)
                 else:
                     self.key_management_widget._load_and_refresh_keys()
             else:
-                self.key_management_widget._load_and_refresh_keys()
+                # В применяемом снимке нет 'api_keys' — это ожидаемо для
+                # настроек, прочитанных из файлов проекта (project_settings.json,
+                # queue_snapshot.db): секретные ключи туда намеренно не пишутся
+                # (см. _strip_secret_key_settings). Не трактуем их отсутствие
+                # как «активных ключей нет» и не затираем уже загруженный
+                # активный набор пустым списком. При этом провайдер проекта
+                # всё равно нужно восстановить (иначе комбобокс останется на
+                # чужом провайдере, а model_settings_widget.set_settings
+                # подставит первую попавшуюся модель этого чужого провайдера) —
+                # переключаем его через тот же боевой метод, но передаём уже
+                # имеющийся в памяти активный набор для provider_id (он был
+                # заполнен циклом по 'active_keys_by_provider' выше, если это
+                # поле присутствовало, либо остался от ранее применённых
+                # глобальных настроек), а не пустой список.
+                if provider_id:
+                    preserved_active_keys = sorted(
+                        self.key_management_widget.current_active_keys_by_provider.get(
+                            provider_id, set()
+                        )
+                    )
+                    self.key_management_widget.set_active_keys_for_provider(
+                        provider_id, preserved_active_keys
+                    )
+                else:
+                    self.key_management_widget._load_and_refresh_keys()
 
             self._update_instances_spinbox_limit()
             saved_instances = settings.get('num_instances')
@@ -4041,6 +4037,8 @@ class InitialSetupPage(ShellPage):
         """Сохраняет UI-состояние в метаданные snapshot-файла очереди."""
         if not snapshot_path or not os.path.exists(snapshot_path) or not settings:
             return
+
+        settings = _strip_secret_key_settings(settings)
 
         conn = None
         try:
@@ -4085,10 +4083,13 @@ class InitialSetupPage(ShellPage):
         if not self.output_folder: return
 
         project_settings_path = os.path.join(self.output_folder, "project_settings.json")
+        # ui-dialogs-setup/logic/3-project-settings-manager-wipes.
+        custom_models_snapshot = api_config.custom_provider_models_snapshot()
         manager_to_save = SettingsManager(config_file=project_settings_path)
         manager_to_save.save_full_session_settings(
             _strip_secret_key_settings(self._get_full_ui_settings())
         )
+        api_config.set_custom_provider_models(custom_models_snapshot)
 
         self.is_settings_dirty = False
         self._refresh_dirty_window_title()
@@ -4195,21 +4196,10 @@ class InitialSetupPage(ShellPage):
         """Запускает синхронизацию проекта в фоновом потоке."""
         if not self.project_manager: return
 
-        from ...utils.project_migrator import SyncThread
-
-        self.wait_dialog = QMessageBox(self)
-        self.wait_dialog.setWindowTitle("Синхронизация")
-        self.wait_dialog.setText("Идет анализ проекта…")
-        self.wait_dialog.setStandardButtons(QMessageBox.StandardButton.NoButton)
-        self.wait_dialog.setModal(True)
-
-        migrator = ProjectMigrator(self.output_folder, self.selected_file, self.project_manager)
-
-        self.sync_thread = SyncThread(migrator, parent_widget=self)
-        self.sync_thread.finished_sync.connect(self._on_sync_finished)
-
-        self.sync_thread.start()
-        show_when_slow(self.wait_dialog)
+        run_project_migrator_sync(
+            self, self.project_manager, self.output_folder, self.selected_file,
+            "Синхронизация", "Идет анализ проекта…", self._on_sync_finished,
+        )
 
     def _on_sync_finished(self, is_project_ready, message):
         """Обрабатывает результат фоновой синхронизации."""
@@ -4389,29 +4379,26 @@ class InitialSetupPage(ShellPage):
         """
         Отправляет команду на остановку сессии через шину событий.
         """
-        if getattr(self, '_pipeline_active', False):
+        state = vars(self)
+        if state.get('_pipeline_active', False):
             self._pipeline_active = False
-            current = getattr(self, '_current_pipeline_stage', None)
-            if current and hasattr(self, 'auto_translate_widget'):
-                self.auto_translate_widget.set_stage_status(current, "error", "Остановлено пользователем")
+            current = state.get('_current_pipeline_stage')
+            auto_widget = state.get('auto_translate_widget')
+            if current and auto_widget is not None:
+                auto_widget.set_stage_status(current, "error", "Остановлено пользователем")
 
-        if self.engine and self.engine.session_id:
-            if self._hard_stop_enabled:
-                self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на немедленную остановку сессии…"})
-                self._post_event('manual_stop_requested')
-            else:
-                self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на плавную остановку сессии…"})
-                self._post_event('soft_stop_requested')
-                self._set_stop_button_mode(True)
+        engine = state.get('engine')
+        has_active_session = bool(engine and engine.session_id) or self._check_and_sync_active_session()
+        if not has_active_session:
+            return
 
-        elif self._check_and_sync_active_session():
-            if self._hard_stop_enabled:
-                self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на немедленную остановку сессии…"})
-                self._post_event('manual_stop_requested')
-            else:
-                self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на плавную остановку сессии…"})
-                self._post_event('soft_stop_requested')
-                self._set_stop_button_mode(True)
+        if self._hard_stop_enabled:
+            self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на немедленную остановку сессии…"})
+            self._post_event('manual_stop_requested')
+        else:
+            self._post_event('log_message', {'message': "[SYSTEM] Отправка запроса на плавную остановку сессии…"})
+            self._post_event('soft_stop_requested')
+            self._set_stop_button_mode(True)
 
     @pyqtSlot()
     def _on_session_finished(self):
@@ -4523,6 +4510,72 @@ class InitialSetupPage(ShellPage):
                 del self._log_session_id
 
 
+    def _collect_content_filter_state(self, need_successful_map: bool = False):
+        """Единая точка сканирования очереди на предмет глав с CONTENT_FILTER.
+
+        Возвращает ``(filtered_chapters, successful_chapters)`` — множества
+        путей глав внутри EPUB. ``successful_chapters`` заполняется только
+        при ``need_successful_map=True``, так как это требует прохода по
+        ``project_manager.get_full_map()``.
+        """
+        filtered_chapters = set()
+        successful_chapters = set()
+
+        state = vars(self)
+        engine = state.get('engine')
+        if not (engine and getattr(engine, 'task_manager', None)):
+            return filtered_chapters, successful_chapters
+
+        all_tasks_state = engine.task_manager.get_ui_state_list()
+
+        successful_map = {}
+        project_manager = state.get('project_manager')
+        if need_successful_map and project_manager:
+            for original, versions in project_manager.get_full_map().items():
+                for suffix, rel_path in versions.items():
+                    if suffix != 'filtered':
+                        full_path = os.path.join(project_manager.project_folder, rel_path)
+                        if os.path.exists(full_path):
+                            successful_map[original] = full_path
+                            break
+
+        for task_info, status, details in all_tasks_state:
+            payload = task_info[1]
+            chapters_in_task = self._extract_chapters_from_payload(payload)
+
+            is_filtered = (status == 'error' and 'CONTENT_FILTER' in details.get('errors', {}))
+
+            for chapter in chapters_in_task:
+                if is_filtered:
+                    filtered_chapters.add(chapter)
+                elif need_successful_map and status == 'success' and chapter in successful_map:
+                    successful_chapters.add(chapter)
+
+        return filtered_chapters, successful_chapters
+
+    def _try_auto_filter_recovery(self, auto_settings: dict, deferred_retry_chapters=None) -> bool:
+        if not (self.engine and self.engine.task_manager and self.project_manager):
+            return False
+        filtered_chapters, _successful_chapters = self._collect_content_filter_state(
+            need_successful_map=True
+        )
+        if not filtered_chapters:
+            return False
+        # Автоматический обход фильтра в текущей ветке не выполняется:
+        # ручной сценарий доступен через _open_filter_packaging_dialog.
+        return False
+
+    def _try_auto_filter_redirect_followup(self, auto_settings: dict, deferred_retry_chapters=None) -> bool:
+        if not (self.engine and self.engine.task_manager):
+            return False
+        filtered_chapters, _successful_chapters = self._collect_content_filter_state(
+            need_successful_map=False
+        )
+        if not filtered_chapters:
+            return False
+        # Автоматический redirect после фильтра в текущей ветке не выполняется.
+        return False
+
     def _open_filter_packaging_dialog(self):
         """
         Открывает диалог для умной пакетной подготовки отфильтрованных глав.
@@ -4532,40 +4585,9 @@ class InitialSetupPage(ShellPage):
             QMessageBox.information(self, "Нет данных", "Менеджер задач не инициализирован.")
             return
 
-        # 1. Получаем ПОЛНЫЙ список состояния задач
-        all_tasks_state = self.engine.task_manager.get_ui_state_list()
-
-        filtered_chapters = set()
-        successful_chapters = set()
-
-        successful_map = {}
-        if self.project_manager:
-            for original, versions in self.project_manager.get_full_map().items():
-                for suffix, rel_path in versions.items():
-                    if suffix != 'filtered':
-                        full_path = os.path.join(self.project_manager.project_folder, rel_path)
-                        if os.path.exists(full_path):
-                            successful_map[original] = full_path
-                            break
-
-        # 2. Итерируемся по актуальному состоянию
-        # ВАЖНО: распаковываем details (третий элемент), чтобы проверить ошибки
-        for task_info, status, details in all_tasks_state:
-            payload = task_info[1]
-            chapters_in_task = []
-            if payload[0] in ('epub', 'epub_chunk'):
-                chapters_in_task.append(payload[2])
-            elif payload[0] == 'epub_batch':
-                chapters_in_task.extend(payload[2])
-
-            # Проверяем наличие ошибки CONTENT_FILTER в деталях задачи
-            is_filtered = (status == 'error' and 'CONTENT_FILTER' in details.get('errors', {}))
-
-            for chapter in chapters_in_task:
-                if is_filtered:
-                    filtered_chapters.add(chapter)
-                elif status == 'success' and chapter in successful_map:
-                    successful_chapters.add(chapter)
+        filtered_chapters, successful_chapters = self._collect_content_filter_state(
+            need_successful_map=True
+        )
 
         if not filtered_chapters:
             QMessageBox.information(self, "Нет данных", "Не найдено задач, остановленных фильтром контента.")
@@ -4652,10 +4674,8 @@ class InitialSetupPage(ShellPage):
                 save_chapters = metadata.get('save_chapters')
                 if save_chapters:
                     all_chapters_in_payloads.update(save_chapters)
-                elif payload[0] == 'epub_batch':
-                    all_chapters_in_payloads.update(payload[2])
-                elif payload[0] in ('epub', 'epub_chunk') and len(payload) > 2:
-                    all_chapters_in_payloads.add(payload[2])
+                else:
+                    all_chapters_in_payloads.update(self._extract_chapters_from_payload(payload))
 
             self.html_files = sorted(list(all_chapters_in_payloads), key=extract_number_from_path)
             self.paths_widget.update_chapters_info(len(self.html_files))
@@ -4665,7 +4685,7 @@ class InitialSetupPage(ShellPage):
             self.translation_options_widget._update_info_text()
 
         # Общие действия после обработки
-        self._post_event('log_message', {'message': f"[INFO] Сформированы задачи для обхода фильтров. Активирован безопасный режим (Content Filter x2); авто-чанкинг фильтра не включается."})
+        self._post_event('log_message', {'message': "[INFO] Сформированы задачи для обхода фильтров. Активирован безопасный режим (Content Filter x2); авто-чанкинг фильтра не включается."})
         self.task_management_widget.set_retry_filtered_button_visible(False)
 
 
@@ -4861,16 +4881,7 @@ class InitialSetupPage(ShellPage):
             return
 
         glossary_sample_list = current_glossary_list[:BENCHMARK_GLOSSARY_SIZE]
-        # Для теста нам нужен полный формат словаря
-        glossary_sample_dict = {}
-        for entry in glossary_sample_list:
-            original = str(entry.get('original') or "").strip()
-            if not original:
-                continue
-            glossary_sample_dict[original] = {
-                'rus': str(entry.get('rus') or ""),
-                'note': str(entry.get('note') or "")
-            }
+        glossary_sample_dict = glossary_list_to_replacer_map(glossary_sample_list)
 
         text_sample = ""
         if self.html_files and self.selected_file:
@@ -5357,15 +5368,7 @@ class InitialSetupPage(ShellPage):
         provider_id = provider_getter()
 
         glossary_list = self.glossary_widget.get_glossary()
-        full_glossary_data = {}
-        for entry in glossary_list:
-            original = str(entry.get('original') or "").strip()
-            if not original:
-                continue
-            full_glossary_data[original] = {
-                'rus': str((entry.get('rus') or entry.get('translation')) or ""),
-                'note': str(entry.get('note') or "")
-            }
+        full_glossary_data = glossary_list_to_replacer_map(glossary_list)
 
         model_settings = self.model_settings_widget.get_settings()
         translation_options = self.translation_options_widget.get_settings()
@@ -5568,12 +5571,12 @@ class InitialSetupPage(ShellPage):
             # НОВОЕ: Авто-переключение на настройки проекта, если они существуют
             project_settings_path = os.path.join(self.output_folder, "project_settings.json")
             if os.path.exists(project_settings_path):
-                print(f"[INFO] Найдены настройки проекта. Автоматическое переключение на локальный режим.")
+                print("[INFO] Найдены настройки проекта. Автоматическое переключение на локальный режим.")
                 with QtCore.QSignalBlocker(self.use_project_settings_btn):
                     self.use_project_settings_btn.setChecked(True)
                 self._toggle_project_settings_mode(True)
             else:
-                print(f"[INFO] Настроек проекта нет. Включение глобального режима.")
+                print("[INFO] Настроек проекта нет. Включение глобального режима.")
                 with QtCore.QSignalBlocker(self.use_project_settings_btn):
                     self.use_project_settings_btn.setChecked(False)
                 self._toggle_project_settings_mode(False)
@@ -5764,6 +5767,7 @@ class InitialSetupPage(ShellPage):
         if active_session_id and not self.is_session_active:
             print(f"[UI RECOVERY] ⚠️ Обнаружена рассинхронизация! Сессия {active_session_id} работает, а диалог спит. Блокирую интерфейс.")
             self.is_session_active = True
+            self._session_active_forced_by_sync = True
 
             # Принудительно переводим UI в режим "Сессия идет" (блокируем инпуты, включаем Стоп)
             self._set_controls_enabled(False)
@@ -5786,7 +5790,24 @@ class InitialSetupPage(ShellPage):
             self._set_controls_enabled(False)
             return True
 
-        # Сессии нет
+        # Сессии нет. Если is_session_active остался True, потому что был
+        # ложно взведён этим же методом по чужой/дочерней сессии (чей
+        # session_finished был проигнорирован из-за is_blocked_by_child_dialog),
+        # сбрасываем его здесь — иначе флаг застревает навсегда и блокирует
+        # check_ready/_mark_settings_as_dirty/_on_glossary_changed и т.д.
+        #
+        # Ограничено случаем _session_active_forced_by_sync: флаг, взведённый
+        # обычным событием 'session_started', НЕ сбрасываем здесь — в штатном
+        # окне завершения сессии движок уже снял current_active_session, а
+        # _finalize_session_state (который сам сбросит is_session_active и
+        # вызовет stop_session) ещё не доставлен через QueuedConnection;
+        # ранний сброс отсюда дублировал бы stop_session/enable-controls
+        # раньше штатного пути.
+        if self.is_session_active and getattr(self, '_session_active_forced_by_sync', False):
+            self.is_session_active = False
+            self._session_active_forced_by_sync = False
+            if self.status_bar:
+                self.status_bar.stop_session()
         self._set_controls_enabled(True)
         return False
 
@@ -5831,8 +5852,7 @@ class InitialSetupPage(ShellPage):
     def on_leave(self) -> None:
         self._disconnect_event_bus()
 
-    @staticmethod
-    def _extract_chapters_from_payload(payload) -> list[str]:
+    def _extract_chapters_from_payload(self, payload) -> list[str]:
         return auto_workflow_helpers.extract_chapters_from_payload(payload)
 
     @staticmethod
@@ -5888,15 +5908,40 @@ class InitialSetupPage(ShellPage):
 
     def _auto_original_chapter_has_cjk(self, internal_path: str | None) -> bool:
         internal_path = str(internal_path or "").strip()
-        if not internal_path or not getattr(self, "selected_file", None):
+        if not internal_path:
             return False
+
+        widget = vars(self).get('translation_options_widget')
+        compositions = vars(widget).get('chapter_compositions') if widget is not None else None
+        if isinstance(compositions, dict):
+            composition = compositions.get(internal_path)
+            if isinstance(composition, dict) and 'is_cjk' in composition:
+                return bool(composition.get('is_cjk'))
+
+        epub_path = vars(self).get('selected_file')
+        if not epub_path or not os.path.exists(epub_path):
+            return False
+
+        cache = vars(self).get('_auto_cjk_original_cache')
+        if not isinstance(cache, dict):
+            cache = {}
+            self._auto_cjk_original_cache = cache
+
+        cache_key = (os.path.abspath(epub_path), internal_path)
+        if cache_key in cache:
+            return cache[cache_key]
+
+        has_cjk = False
         try:
-            import zipfile
-            with open(self.selected_file, "rb") as epub_file, zipfile.ZipFile(epub_file, "r") as epub_zip:
-                original_html = epub_zip.read(internal_path).decode("utf-8", "ignore")
-            return auto_workflow_helpers.text_has_cjk(original_html)
+            with zipfile.ZipFile(epub_path, 'r') as epub_zip:
+                if internal_path in epub_zip.namelist():
+                    original_html = epub_zip.read(internal_path).decode('utf-8', errors='ignore')
+                    has_cjk = auto_workflow_helpers.text_has_cjk(original_html)
         except Exception:
-            return False
+            has_cjk = False
+
+        cache[cache_key] = has_cjk
+        return has_cjk
 
     def _get_effective_auto_short_ratio_limit(self, auto_settings: dict | None, result_data: dict | None = None):
         return auto_workflow_helpers.effective_auto_short_ratio_limit(
@@ -5953,12 +5998,11 @@ class InitialSetupPage(ShellPage):
         return translation_options, mode, has_override, batch_token_limit, batch_task_limit, token_profile
 
 
-class _InitialSetupDialogMeta(type(QDialog)):
-    def __getattr__(cls, name):
-        return getattr(InitialSetupPage, name)
-
-
-class InitialSetupDialog(QDialog, metaclass=_InitialSetupDialogMeta):
+class InitialSetupDialog(
+    PageDialogProxyMixin,
+    QDialog,
+    metaclass=make_page_delegating_meta(InitialSetupPage),
+):
     """Thin window wrapper hosting InitialSetupPage (preserves the old QDialog API)."""
 
     def __init__(self, parent=None, prefill_data=None):
@@ -5986,16 +6030,15 @@ class InitialSetupDialog(QDialog, metaclass=_InitialSetupDialogMeta):
         self._returning_to_main_menu = True
         self.close()
 
-    def __getattr__(self, name):
-        page = self.__dict__.get("page")
-        if page is not None:
-            return getattr(page, name)
-        raise AttributeError(name)
-
     def closeEvent(self, event):
-        # MOVED from the page; self.<x> → self.page.<x> for _disconnect_event_bus/_prepare_for_close
+        # MOVED from the page; self.<x> -> self.page.<x> for on_leave/_prepare_for_close.
+        # on_leave() (а не только _disconnect_event_bus()) вызывается, чтобы
+        # штатно погасить filter-redirect движки
+        # (_shutdown_parallel_filter_redirect_runs) перед тем, как окно
+        # закроется - иначе их QThread'ы (с parent окна) уничтожаются
+        # работающими.
         if self._returning_to_main_menu:
-            self.page._disconnect_event_bus()
+            self.page.on_leave()
             return_to_main_menu()
             event.accept()
             return
@@ -6006,7 +6049,7 @@ class InitialSetupDialog(QDialog, metaclass=_InitialSetupDialogMeta):
         if not self.page._prepare_for_close():
             event.ignore()
             return
-        self.page._disconnect_event_bus()
+        self.page.on_leave()
         if action == "menu":
             return_to_main_menu()
         event.accept()

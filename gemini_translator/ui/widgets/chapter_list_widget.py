@@ -308,7 +308,7 @@ def get_task_display_texts(task_payload, chapter_widget=None) -> tuple[str, str]
             total_chunks = task_payload[5] if len(task_payload) > 5 else -1
 
             original_filename = os.path.basename(epub_path)
-            display_text = f"쪼 ЧАНК {chunk_index + 1}/{total_chunks} из '{os.path.basename(chapter_path)}'"
+            display_text = f"🧩 ЧАНК {chunk_index + 1}/{total_chunks} из '{os.path.basename(chapter_path)}'"
             char_suffix = _char_suffix([chapter_path])
             if char_suffix:
                 display_text += char_suffix

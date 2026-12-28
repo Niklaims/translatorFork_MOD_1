@@ -783,7 +783,11 @@ class TranslationProjectManager:
         относительных путей ко всем найденным файлам-переводам.
         """
         from ..api import config as api_config
-        all_possible_suffixes = api_config.all_translated_suffixes() + ['_validated.html']
+        all_possible_suffixes = sorted(
+            set(api_config.all_translated_suffixes() + ['_validated.html']),
+            key=len,
+            reverse=True,
+        )
         files_set = set()
 
         for root, _, files in os.walk(self.project_folder):
@@ -803,7 +807,13 @@ class TranslationProjectManager:
         if not os.path.exists(original_epub_path): return []
         
         from ..api import config as api_config
-        all_possible_suffixes = api_config.all_translated_suffixes() + ['_validated.html']
+        # Сначала длинные суффиксы: иначе более короткий суффикс может
+        # перехватить конец имени файла, предназначенного другому провайдеру.
+        all_possible_suffixes = sorted(
+            set(api_config.all_translated_suffixes() + ['_validated.html']),
+            key=len,
+            reverse=True,
+        )
         untracked_files_list = []
 
         # 1. Получаем два простых set'а
