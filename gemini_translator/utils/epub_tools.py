@@ -360,11 +360,9 @@ class EpubUpdater:
 
         with zipfile.ZipFile(self.original_epub_path, 'r') as original_zip:
             
-            # Список всех файлов для поиска TOC
-            all_files = original_zip.namelist()
-            
             for item in original_zip.infolist():
-                if item.is_dir(): continue
+                if item.is_dir():
+                    continue
                 
                 # Читаем содержимое
                 content_bytes = original_zip.read(item.filename)
@@ -804,7 +802,12 @@ def resolve_manifest_href_to_zip_path(zip_file, opf_dir, href):
 
     Возвращает путь внутри zip либо None, если ничего не подошло.
     """
-    normalized_href = href.replace("\\", "/")
+    # Query-строка или фрагмент (например, 'chapter1.xhtml?v=2' или
+    # 'chapter1.xhtml#part2') частью пути внутри zip не являются и мешают
+    # и точному совпадению, и фолбэку по basename. Срезаем их до разбора —
+    # иначе весь spine-порядок молча теряется, а главы съезжают в сортировку
+    # по имени файла (новые главы с большими номерами уезжают в самый низ).
+    normalized_href = href.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
     full_path = posixpath.join(opf_dir, normalized_href) if opf_dir else normalized_href
 
     parts = full_path.split("/")

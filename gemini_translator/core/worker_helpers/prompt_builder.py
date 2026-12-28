@@ -439,7 +439,6 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
             final_text_for_api,
             glossary_string,
             system_instruction_text,
-            batch_mode=True,
             previous_chapter_reference=previous_reference,
         )
         return user_prompt, self.system_instruction, debug_report, original_contents
@@ -494,7 +493,6 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
             base_text_for_api,
             glossary_string,
             system_instruction_text,
-            batch_mode=True,
             previous_chapter_reference=previous_reference,
         )
         debug_report = f"{debug_report}\nTRANSPORT: JSON_BATCH"
@@ -579,7 +577,6 @@ Any earlier instruction about raw HTML or chapter boundary markers is overridden
         text_for_api,
         glossary_string,
         system_instruction_text,
-        batch_mode=False,
         previous_chapter_reference=None,
     ):
         """

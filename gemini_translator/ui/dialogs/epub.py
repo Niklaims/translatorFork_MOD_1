@@ -10,23 +10,20 @@
 
 import os
 import re
-import glob
 import zipfile
 import shutil
 import tempfile
 import json
 import html as html_lib
 import unicodedata
-from xml.etree import ElementTree as ET
 
 from defusedxml import ElementTree as SafeET
 import traceback
-from functools import partial
 import io
-import mimetypes
 # --- Импорты из PyQt6 ---
 from PyQt6 import QtWidgets, QtCore, QtGui
-from PyQt6.QtCore import pyqtSignal, pyqtSlot, QThread
+from PyQt6.QtCore import pyqtSignal, QThread
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QListWidget, QPushButton, QListWidgetItem, QTableWidget,
     QTableWidgetItem, QGroupBox, QFormLayout, QFileDialog, QTextEdit, QMessageBox,
@@ -53,13 +50,12 @@ from ...utils.epub_tools import (
     # слишком медленным (см. _scan_chapter_titles_batch).
     _extract_first_epub_heading_text_regex,
 )
-from ...utils.text import unify_paragraphs_for_ai
 from ...utils.epub_cleaner import EpubCleaner
 from ...utils.epub_analyzer import EpubAnalyzer
 from ...utils.project_manager import TranslationProjectManager
 from ...utils.project_migrator import ProjectMigrator, SyncThread
 from ...utils.translation_versions import sort_translation_versions_for_epub_build
-from ..widgets.common_widgets import NoScrollComboBox
+from ..widgets.common_widgets import ElidingComboBox
 from .chapter_editor import ChapterEditorDialog
 from ...core.epub_deep_cleanup_helpers import (
     DEEP_CLEANUP_RECOMMENDED_TAG_OVERRIDES,
@@ -73,22 +69,9 @@ from ...core.epub_deep_cleanup_helpers import (
 from ..overlay_host import exec_dialog
 from ..widgets.overlay_tab_widget import install_tab_fade
 from ...core.epub_duplicate_helpers import (
-    DUPLICATE_REVIEW_BLOCK_TAGS,
     analyze_duplicate_findings,
-    blocks_are_equivalent,
-    blocks_look_like_same_heading,
-    build_tag_path,
-    collect_boundary_duplicate_findings,
-    collect_start_duplicate_findings,
     extract_duplicate_review_blocks,
-    format_duplicate_preview_blocks,
-    get_duplicate_block_text,
-    get_duplicate_text_tokens,
-    is_meaningful_duplicate_text,
-    merge_finding_entry,
-    normalize_duplicate_text,
     resolve_tag_path,
-    summarize_duplicate_run,
 )
 
 # --- Вспомогательная функция (перенесена сюда, так как используется только здесь) ---
@@ -96,6 +79,44 @@ def btn(text, func):
     b = QPushButton(text)
     b.clicked.connect(func)
     return b
+
+
+def _theme_icon(svg_name: str, color: str, size: int = 16):
+    """Загрузить SVG-иконку из assets и перекрасить stroke под цвет темы.
+
+    Возвращает QIcon либо пустой QIcon, если файл отсутствует/битый.
+    """
+    from pathlib import Path
+    try:
+        svg_path = Path(__file__).resolve().parent.parent / "assets" / svg_name
+        svg_text = svg_path.read_text(encoding="utf-8").replace("#6f7b88", color)
+        renderer = QSvgRenderer(svg_text.encode("utf-8"))
+        pixmap = QtGui.QPixmap(QtCore.QSize(size, size))
+        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        return QtGui.QIcon(pixmap)
+    except Exception:
+        return QtGui.QIcon()
+
+
+def _wire_file_combo(combo):
+    """Настраивает комбобокс колонки «Файл перевода».
+
+    Полный путь текущего элемента показывается в тултипе и обновляется
+    при смене выбора — длинное имя файла при этом не теряется, даже когда
+    колонка элидит текст многоточием.
+
+    Вертикальные отступы темы (5px сверху/снизу) оставляли слишком мало места
+    под десцендеры букв — текст снизу резался. Для этих комбобоксов ужимаем
+    вертикальный padding до 3px, чтобы глифы и иконка влезали целиком.
+    """
+    combo.setStyleSheet("QComboBox { padding-top: 3px; padding-bottom: 3px; }")
+    combo.setToolTip(combo.currentData() or combo.currentText())
+    combo.currentIndexChanged.connect(
+        lambda _index: combo.setToolTip(combo.currentData() or combo.currentText())
+    )
 
 
 DEEP_CLEANUP_SETTINGS_ORG = "gemini_translator"
@@ -414,6 +435,7 @@ class EpubHtmlSelectorDialog(QDialog):
         self._size_cache = {}
         self._chapter_title_cache = {}
         self._previous_source_selection_cutoff = None
+        self._previous_source_selection_indices = None
         self._current_filter_mode = self._show_all_chapters
         self._is_virtual_file_dirty = False # Флаг, что виртуальный файл был изменен
         self.deep_cleanup_settings = load_deep_cleanup_settings()
@@ -900,6 +922,120 @@ class EpubHtmlSelectorDialog(QDialog):
 
         return None
 
+    @classmethod
+    def _find_prepended_previous_cutoff(cls, current_titles, previous_titles):
+        """Находит индекс главы, с которой начинается повторённый хвост
+        прошлой переведённой пачки, когда новые главы стоят В НАЧАЛЕ книги
+        (предыдущая пачка — хвост нового файла, а не его начало).
+
+        Симметричен find_previous_title_cutoff, но идёт по прошлой пачке
+        с ПЕРВОГО названия и возвращает позицию первой реально повторившейся
+        главы (или None, если границу однозначно не найти).
+        """
+        current = [cls._normalize_chapter_title(title) for title in current_titles or []]
+        previous = []
+        for title in previous_titles or []:
+            normalized_title = cls._normalize_chapter_title(title)
+            if normalized_title:
+                previous.append(normalized_title)
+        if not current or not previous:
+            return None
+
+        for previous_index in range(len(previous)):
+            target_title = previous[previous_index]
+            candidates = [
+                index for index, title in enumerate(current)
+                if title == target_title
+            ]
+            if not candidates:
+                continue
+            if len(candidates) == 1:
+                return candidates[0]
+
+            # Одинаковые названия разрешаем по ПОСЛЕДУЮЩЕМУ контексту
+            # (зеркально find_previous_title_cutoff). При равном результате
+            # границу не ставим, чтобы не потерять текст.
+            scores = {}
+            for candidate in candidates:
+                score = 0
+                old_index = previous_index
+                new_index = candidate
+                while (
+                    old_index < len(previous)
+                    and new_index < len(current)
+                    and previous[old_index] == current[new_index]
+                ):
+                    score += 1
+                    old_index += 1
+                    new_index += 1
+                scores[candidate] = score
+
+            best_score = max(scores.values())
+            best_candidates = [
+                candidate for candidate, score in scores.items()
+                if score == best_score
+            ]
+            if len(best_candidates) == 1:
+                return best_candidates[0]
+            return None
+
+        return None
+
+    @classmethod
+    def _previous_batch_selection(cls, current_titles, previous_titles):
+        """Возвращает индексы глав новой пачки, отсутствующих в прошлой
+        переведённой пачке, либо None, если границу определить нельзя
+        (вызывающий код тогда оставляет выбор как есть).
+
+        Поддерживает оба направления, в которых может находиться старая
+        пачка относительно новой:
+          * старая пачка — в начале, новые главы после неё (обычный случай);
+          * новые главы — в начале книги, старая пачка — хвост (например,
+            EPUB пересобран так, что свежие главы идут первыми).
+        Из двух вариантов выбирается тот, где больше глав, не входивших в
+        прошлую пачку; при равенстве — вариант с меньшим числом глав.
+        """
+        current = [cls._normalize_chapter_title(title) for title in current_titles or []]
+        previous = []
+        for title in previous_titles or []:
+            normalized_title = cls._normalize_chapter_title(title)
+            if normalized_title:
+                previous.append(normalized_title)
+        if not current or not previous:
+            return None
+
+        previous_set = set(previous)
+
+        def _newness(indices):
+            return sum(1 for i in indices if current[i] not in previous_set)
+
+        candidates = []
+
+        # Вариант 1: старая пачка в начале, новые главы — после неё.
+        cutoff = cls.find_previous_title_cutoff(current, previous)
+        if cutoff is not None and cutoff + 1 < len(current):
+            tail = list(range(cutoff + 1, len(current)))
+            candidates.append((_newness(tail), len(tail), tail))
+
+        # Вариант 2: новые главы в начале, старая пачка — хвост.
+        cut_before = cls._find_prepended_previous_cutoff(current, previous)
+        if cut_before is not None and cut_before > 0:
+            head = list(range(0, cut_before))
+            candidates.append((_newness(head), len(head), head))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        if len(candidates) > 1:
+            best, second = candidates[0], candidates[1]
+            # Равенство по числу новых глав и по длине выбора означает, что
+            # новый контент есть и до, и после прошлой пачки. Угадывать одну
+            # сторону здесь опасно (вторая часть новых глав будет скрыта из
+            # выбора), поэтому оставляем выбор как есть.
+            if (best[0], best[1]) == (second[0], second[1]) and best[2] != second[2]:
+                return None
+        return candidates[0][2]
+
     def _apply_previous_source_title_cutoff(self):
         previous_titles = getattr(
             self,
@@ -913,28 +1049,43 @@ class EpubHtmlSelectorDialog(QDialog):
             self._chapter_title_cache.get(chapter, "")
             for chapter in self.all_chapters
         ]
-        cutoff = self.find_previous_title_cutoff(
+        indices = self._previous_batch_selection(
             current_titles,
             previous_titles,
         )
-        if cutoff is None:
+        if indices is None:
             return False
 
-        self._previous_source_selection_cutoff = cutoff
+        # Legacy-поле (аппенд-сценарий) сохраняем для совместимости и тестов;
+        # фактический выбор теперь определяется полным набором индексов.
+        self._previous_source_selection_indices = list(indices)
+        self._previous_source_selection_cutoff = self.find_previous_title_cutoff(
+            current_titles,
+            previous_titles,
+        )
         if self._ui_is_built and self.list_widget.count():
             self._current_filter_mode()
         return True
 
     def _select_chapters_after_previous_source(self):
-        cutoff = getattr(self, '_previous_source_selection_cutoff', None)
-        if cutoff is None:
+        indices = getattr(self, '_previous_source_selection_indices', None)
+        if indices is None:
+            cutoff = getattr(self, '_previous_source_selection_cutoff', None)
+            if cutoff is None:
+                return False
+            indices = list(range(cutoff + 1, len(self.all_chapters)))
+        if not indices:
             return False
 
-        chapters_after_cutoff = set(self.all_chapters[cutoff + 1:])
+        selected_paths = {
+            self.all_chapters[index]
+            for index in indices
+            if index < len(self.all_chapters)
+        }
         for index in range(self.list_widget.count()):
             item = self.list_widget.item(index)
             file_path = item.data(QtCore.Qt.ItemDataRole.UserRole)
-            item.setSelected(file_path in chapters_after_cutoff)
+            item.setSelected(file_path in selected_paths)
         return True
     
     def _filter_show_untranslated(self):
@@ -1031,7 +1182,7 @@ class EpubHtmlSelectorDialog(QDialog):
             msg_box.setIcon(QMessageBox.Icon.Information)
             
             btn_open = msg_box.addButton("Открыть инструменты", QMessageBox.ButtonRole.AcceptRole)
-            btn_close = msg_box.addButton("Закрыть", QMessageBox.ButtonRole.RejectRole)
+            msg_box.addButton("Закрыть", QMessageBox.ButtonRole.RejectRole)
             
             msg_box.exec()
             
@@ -1256,6 +1407,7 @@ class EpubHtmlSelectorDialog(QDialog):
         self._size_cache = {}
         self._chapter_title_cache = {}
         self._previous_source_selection_cutoff = None
+        self._previous_source_selection_indices = None
         self._title_scan_index = None  # останавливает цепочку батч-скана заголовков
 
         # Показываем заглушку
@@ -1340,10 +1492,21 @@ class TranslatedChaptersManagerDialog(QDialog):
         # --- Основной вертикальный лейаут ---
         main_layout = QVBoxLayout(self)
         
-        # Заголовок
+        # Заголовок (иконка книги + текст)
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_icon = _theme_icon("book.svg", theme_manager.color("accent"), 18)
+        header_icon_label = QLabel()
+        if not header_icon.isNull():
+            header_icon_label.setPixmap(header_icon.pixmap(18, 18))
+        header_icon_label.setFixedSize(18, 18)
+        header_icon_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        header_row.addWidget(header_icon_label)
         header = QLabel("Управление структурой книги")
         header.setStyleSheet("font-weight: bold; font-size: 14px;")
-        main_layout.addWidget(header)
+        header_row.addWidget(header)
+        header_row.addStretch()
+        main_layout.addLayout(header_row)
 
         # --- Блок настроек сортировки (скрытый чекбокс) ---
         sort_options_layout = QHBoxLayout()
@@ -1374,7 +1537,13 @@ class TranslatedChaptersManagerDialog(QDialog):
         header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        # Ctrl/Shift+клик выделяют несколько строк (например, чтобы удалить их
+        # одним действием). Раньше был SingleSelection — мультивыделение не работало.
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        # Строки повыше: комбобокс «Файл перевода» с отступами темы (5px сверху/
+        # снизу) при стандартных 30px резал нижнюю часть текста (десцендеры p/y/g
+        # и подчёркивания) — при 36px текст и иконка видны целиком.
+        self.table.verticalHeader().setDefaultSectionSize(36)
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.itemSelectionChanged.connect(self._update_preview_button_state)
         self.table.cellDoubleClicked.connect(self._preview_selected_chapter)
@@ -1415,15 +1584,16 @@ class TranslatedChaptersManagerDialog(QDialog):
 
         # --- Панель действий с файлами ---
         actions_layout = QHBoxLayout()
+        actions_layout.setSpacing(6)
         self.btn_add_custom = QPushButton("➕ Добавить файлы…")
         self.btn_add_custom.clicked.connect(self.add_custom_chapters)
         
-        self.btn_replace = QPushButton("🔄 Заменить выбранный…")
+        self.btn_replace = QPushButton("🔄 Заменить…")
         self.btn_replace.clicked.connect(self.replace_selected_file)
         
-        self.btn_delete = QPushButton("❌ Удалить выбранный")
+        self.btn_delete = QPushButton("❌ Удалить")
         self.btn_delete.clicked.connect(self.delete_selected_file)
-        self.btn_duplicate_cleanup = QPushButton("🪞 Повторы в главах")
+        self.btn_duplicate_cleanup = QPushButton("Повторы в главах")
         self.btn_duplicate_cleanup.clicked.connect(self._open_duplicate_cleanup_for_translated_files)
         self.btn_preview = QPushButton("Редактор главы")
         self.btn_preview.clicked.connect(self._preview_selected_chapter)
@@ -1435,16 +1605,24 @@ class TranslatedChaptersManagerDialog(QDialog):
         actions_layout.addWidget(self.btn_duplicate_cleanup)
         actions_layout.addWidget(self.btn_preview)
         actions_layout.addStretch()
+        main_layout.addLayout(actions_layout)
+
+        # Подсказка + кнопки «Выбрать все»/«Снять все» в одной строке: так
+        # панель действий выше не переполняется на узких окнах.
+        selection_row = QHBoxLayout()
+        self.selection_hint_label = QLabel(
+            "Галочки определяют, какие главы войдут в сборку. Shift по галочке "
+            "выделяет диапазон; Ctrl/Shift+клик выделяют несколько строк таблицы."
+        )
+        self.selection_hint_label.setStyleSheet(f"color: {theme_manager.color('text_secondary')}; font-style: italic;")
+        selection_row.addWidget(self.selection_hint_label, 1)
         self.btn_check_all = QPushButton("Выбрать все")
         self.btn_check_all.clicked.connect(lambda: self._set_all_chapters_checked(True))
         self.btn_uncheck_all = QPushButton("Снять все")
         self.btn_uncheck_all.clicked.connect(lambda: self._set_all_chapters_checked(False))
-        actions_layout.addWidget(self.btn_check_all)
-        actions_layout.addWidget(self.btn_uncheck_all)
-        main_layout.addLayout(actions_layout)
-        self.selection_hint_label = QLabel("Галочки определяют, какие главы войдут в сборку. Shift по галочке выделяет диапазон.")
-        self.selection_hint_label.setStyleSheet(f"color: {theme_manager.color('text_secondary')}; font-style: italic;")
-        main_layout.addWidget(self.selection_hint_label)
+        selection_row.addWidget(self.btn_check_all)
+        selection_row.addWidget(self.btn_uncheck_all)
+        main_layout.addLayout(selection_row)
 
         # --- Группа выбора режима ---
         mode_group = QGroupBox("Режим сборки")
@@ -1520,7 +1698,11 @@ class TranslatedChaptersManagerDialog(QDialog):
         main_layout.addWidget(self.metadata_group)
 
         # Кнопки запуска, OPDS и закрытия
-        self.create_epub_btn = QPushButton("🚀 Собрать EPUB")
+        self.create_epub_btn = QPushButton("Собрать EPUB")
+        _build_icon = _theme_icon("book.svg", theme_manager.color("accent_text"), 16)
+        if not _build_icon.isNull():
+            self.create_epub_btn.setIcon(_build_icon)
+            self.create_epub_btn.setIconSize(QtCore.QSize(16, 16))
         self.create_epub_btn.setStyleSheet(f"background-color: {theme_manager.color('success')}; color: {theme_manager.color('accent_text')}; font-weight: bold; padding: 5px;")
         self.create_epub_btn.clicked.connect(self.create_epub)
         bottom_buttons = QHBoxLayout()
@@ -1702,7 +1884,7 @@ class TranslatedChaptersManagerDialog(QDialog):
 
         # Колонка 2: Выбор файла
         # Для добавленного вручную файла сразу создаем комбобокс с этим файлом
-        combo = NoScrollComboBox()
+        combo = ElidingComboBox()
         combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         combo.setMinimumContentsLength(24)
         file_icon = self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_FileIcon)
@@ -1710,6 +1892,7 @@ class TranslatedChaptersManagerDialog(QDialog):
         combo.addItem(file_icon, fname, userData=file_path)
         combo.setCurrentIndex(0)
         combo.currentIndexChanged.connect(self._update_preview_button_state)
+        _wire_file_combo(combo)
         self.table.setCellWidget(row, self.COL_FILE, combo)
         
     def _restore_full_view(self):
@@ -2026,7 +2209,7 @@ class TranslatedChaptersManagerDialog(QDialog):
         item_path.setData(QtCore.Qt.ItemDataRole.UserRole, internal_path)
         item_path.setFlags(item_path.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
 
-        combo = NoScrollComboBox()
+        combo = ElidingComboBox()
         combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         combo.setMinimumContentsLength(24)
         file_icon = self._version_file_icon
@@ -2042,6 +2225,7 @@ class TranslatedChaptersManagerDialog(QDialog):
 
         combo.setCurrentIndex(0 if combo.count() else -1)
         combo.currentIndexChanged.connect(self._update_preview_button_state)
+        _wire_file_combo(combo)
         self.table.setCellWidget(row, self.COL_FILE, combo)
             
     def _renumber_rows(self):
@@ -2178,7 +2362,7 @@ class TranslatedChaptersManagerDialog(QDialog):
         # Поэтому надежнее создать новые виджеты с теми же данными.
         
         def clone_combo(old_combo):
-            new_combo = NoScrollComboBox()
+            new_combo = ElidingComboBox()
             new_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             new_combo.setMinimumContentsLength(24)
             if old_combo:
@@ -2186,6 +2370,7 @@ class TranslatedChaptersManagerDialog(QDialog):
                     new_combo.addItem(old_combo.itemIcon(i), old_combo.itemText(i), userData=old_combo.itemData(i))
                 new_combo.setCurrentIndex(old_combo.currentIndex())
             new_combo.currentIndexChanged.connect(self._update_preview_button_state)
+            _wire_file_combo(new_combo)
             return new_combo
 
         self.table.setCellWidget(row1, self.COL_FILE, clone_combo(w2))
@@ -2268,28 +2453,48 @@ class TranslatedChaptersManagerDialog(QDialog):
 
     def delete_selected_file(self):
         """
-        Удаление с выбором:
+        Удаление с выбором (поддерживает несколько выделенных строк):
         1. Удалить физически с диска.
-        2. Просто убрать строку из таблицы (исключить из сборки).
+        2. Просто убрать строки из таблицы (исключить из сборки).
         """
-        current_row = self.table.currentRow()
-        if current_row < 0:
+        rows = [
+            index.row()
+            for index in self.table.selectionModel().selectedRows()
+            if not self.table.isRowHidden(index.row())
+        ]
+        if not rows:
+            current_row = self.table.currentRow()
+            if current_row >= 0 and not self.table.isRowHidden(current_row):
+                rows = [current_row]
+        if not rows:
             return
 
-        # 1. Сбор данных о жертве
-        internal_path_item = self.table.item(current_row, self.COL_SOURCE)
-        version_combo = self.table.cellWidget(current_row, self.COL_FILE)
-        
-        filepath_to_handle = None
-        if version_combo:
-            filepath_to_handle = version_combo.currentData()
-            
-        filename_display = os.path.basename(filepath_to_handle) if filepath_to_handle else "выбранный элемент"
+        rows = sorted(set(rows))
+
+        # 1. Сбор данных о «жертвах» (строки ещё существуют в таблице)
+        victims = []
+        for current_row in rows:
+            version_combo = self.table.cellWidget(current_row, self.COL_FILE)
+            filepath_to_handle = version_combo.currentData() if version_combo else None
+            victims.append((current_row, filepath_to_handle))
+
+        if len(victims) == 1:
+            filepath_to_handle = victims[0][1]
+            filename_display = (
+                os.path.basename(filepath_to_handle) if filepath_to_handle else "выбранный элемент"
+            )
+            question = f"Что сделать с элементом:\n<b>{filename_display}</b>?"
+        else:
+            first_name = os.path.basename(victims[0][1]) if victims[0][1] else "выбранный элемент"
+            question = (
+                f"Что сделать с <b>{len(victims)} элементами</b>?\n"
+                f"Первый: {first_name}"
+            )
 
         # 2. Создаем диалог с тремя путями
         msg_box = QMessageBox(self)
         msg_box.setWindowTitle("Варианты удаления")
-        msg_box.setText(f"Что сделать с элементом:\n<b>{filename_display}</b>?")
+        msg_box.setText(question)
         msg_box.setIcon(QMessageBox.Icon.Question)
         
         # Настраиваем кнопки
@@ -2308,33 +2513,36 @@ class TranslatedChaptersManagerDialog(QDialog):
 
         # 3. Ветка физического уничтожения
         if clicked == btn_delete_disk:
-            try:
-                if filepath_to_handle and os.path.exists(filepath_to_handle):
-                    os.remove(filepath_to_handle)
+            for current_row, filepath_to_handle in victims:
+                try:
+                    if filepath_to_handle and os.path.exists(filepath_to_handle):
+                        os.remove(filepath_to_handle)
 
-                    # Если файл был привязан к структуре проекта, обновляем JSON проекта
-                    if internal_path_item:
-                        internal_path = internal_path_item.data(QtCore.Qt.ItemDataRole.UserRole)
-                        # internal_path может быть пустым, если это кастомный файл.
-                        # Если не пустой - значит это перевод оригинальной главы.
-                        if internal_path: 
-                            from ...api import config as api_config
-                            suffix_to_remove = None
-                            # Пытаемся понять, какой именно суффикс был у файла
-                            for suffix in api_config.all_translated_suffixes() + ["_validated.html"]:
-                                if filepath_to_handle.endswith(suffix):
-                                    suffix_to_remove = suffix
-                                    break
-                            
-                            if suffix_to_remove:
-                                self.project_manager.remove_translation(internal_path, suffix_to_remove)
-            except Exception as e:
-                QMessageBox.critical(self, "Ошибка ввода-вывода", f"Не удалось удалить файл с диска:\n{e}")
-                return
+                        # Если файл был привязан к структуре проекта, обновляем JSON проекта
+                        internal_path_item = self.table.item(current_row, self.COL_SOURCE)
+                        if internal_path_item:
+                            internal_path = internal_path_item.data(QtCore.Qt.ItemDataRole.UserRole)
+                            # internal_path может быть пустым, если это кастомный файл.
+                            # Если не пустой - значит это перевод оригинальной главы.
+                            if internal_path:
+                                from ...api import config as api_config
+                                suffix_to_remove = None
+                                # Пытаемся понять, какой именно суффикс был у файла
+                                for suffix in api_config.all_translated_suffixes() + ["_validated.html"]:
+                                    if filepath_to_handle.endswith(suffix):
+                                        suffix_to_remove = suffix
+                                        break
+
+                                if suffix_to_remove:
+                                    self.project_manager.remove_translation(internal_path, suffix_to_remove)
+                except Exception as e:
+                    QMessageBox.critical(self, "Ошибка ввода-вывода", f"Не удалось удалить файл с диска:\n{e}")
+                    return
 
         # 4. Ветка визуального удаления (общая для обоих случаев)
-        # Мы просто удаляем строку UI. Это мгновенная операция (0.00ms).
-        self.table.removeRow(current_row)
+        # Удаляем строки в обратном порядке, чтобы индексы не «поехали».
+        for current_row in reversed(rows):
+            self.table.removeRow(current_row)
         
         # Быстрый пересчет номеров (текстовая операция)
         self._renumber_rows()
@@ -2626,7 +2834,7 @@ class TranslatedChaptersManagerDialog(QDialog):
             
             # Добавляем кнопки
             yes_button = msg_box.addButton("Да, запустить сверку", QMessageBox.ButtonRole.YesRole)
-            no_button = msg_box.addButton("Нет, отменить сборку", QMessageBox.ButtonRole.NoRole)
+            msg_box.addButton("Нет, отменить сборку", QMessageBox.ButtonRole.NoRole)
             
             msg_box.exec()
             

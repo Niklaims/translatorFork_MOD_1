@@ -1,10 +1,6 @@
 # gemini_translator/utils/project_migrator.py
 
 import os
-import re
-import shutil
-import zipfile
-from .project_manager import TranslationProjectManager
 from PyQt6.QtWidgets import QMessageBox
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot, QMutex, QWaitCondition, Qt, QObject
 
@@ -138,10 +134,13 @@ class ProjectMigrator:
             
             # --- Этап 2 (НОВЫЙ): Проверка "призрачных" записей (главы удалены из EPUB) ---
             epub_structure = self.project_manager._build_epub_structure_map(self.original_epub_path)
+            normalized_epub_structure = {
+                path.replace('\\', '/') for path in epub_structure
+            }
             if epub_structure: # Проверяем, только если EPUB успешно прочитан
                 ghost_entries = [
                     original for original in self.project_manager.get_all_originals()
-                    if original not in epub_structure
+                    if original.replace('\\', '/') not in normalized_epub_structure
                 ]
                 if ghost_entries:
                     if communicator.ask_cleanup_ghosts(ghost_entries):

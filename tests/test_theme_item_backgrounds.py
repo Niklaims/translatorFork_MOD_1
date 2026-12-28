@@ -102,6 +102,9 @@ def app_settings(qt_app, tmp_path):
     qt_app.global_version = ""
     yield settings
     settings.flush()
+    # Не оставляем общий QApplication со ссылкой на временный SettingsManager.
+    qt_app.settings_manager = None
+    qt_app.get_settings_manager = None
 
 
 def _wait_until(qt_app, predicate, timeout: float = 5.0) -> None:

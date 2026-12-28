@@ -285,6 +285,42 @@ def test_read_spine_html_order_unquotes_normalizes_dotdot_and_falls_back_to_base
         ]
 
 
+def test_read_spine_html_order_strips_query_strings_and_fragments_from_hrefs(tmp_path):
+    """Реальные EPUB с query/fragment в href (например,
+    'chapter1.xhtml?v=2') не должны терять spine-порядок: без среза query
+    весь spine молча вырождался бы в сортировку по имени файла, и новые
+    главы с большими номерами уезжали бы в самый низ, хотя в книге они
+    идут первыми."""
+    epub_path = _make_epub(
+        tmp_path,
+        "book.epub",
+        {
+            "META-INF/container.xml": CONTAINER_XML.format(path="OEBPS/content.opf"),
+            "OEBPS/content.opf": _make_opf(
+                [
+                    ("c101", "chapter_101.xhtml?v=2"),
+                    ("c102", "chapter_102.xhtml#sec1"),
+                    ("c1", "text/chapter_1.xhtml?v=2"),
+                ],
+                ["c101", "c102", "c1"],
+            ),
+            "OEBPS/chapter_101.xhtml": "<html><body>101</body></html>",
+            "OEBPS/chapter_102.xhtml": "<html><body>102</body></html>",
+            "OEBPS/text/chapter_1.xhtml": "<html><body>1</body></html>",
+        },
+    )
+
+    assert get_epub_chapter_order(str(epub_path), return_method=True) == (
+        [
+            "OEBPS/chapter_101.xhtml",
+            "OEBPS/chapter_102.xhtml",
+            "OEBPS/text/chapter_1.xhtml",
+        ],
+        "spine",
+    )
+
+
+
 def test_simple_epub_reader_routes_spine_order_through_canonical_epub_tools_function(tmp_path, monkeypatch):
     """SimpleEpubReader.get_ordered_html_files не должен разбирать
     manifest/spine самостоятельно — вызов обязан идти через

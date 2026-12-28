@@ -46,14 +46,10 @@ def run_translator_only():
     try:
         while True:
             main_window_to_run = None
-            loading_dialog = app_main.LoadingDialog()
 
             try:
                 main_window_to_run = _create_translator_window()
             except Exception as error:
-                if loading_dialog.isVisible():
-                    loading_dialog.close()
-
                 tb_str = "".join(
                     traceback.format_exception(type(error), error, error.__traceback__)
                 )
@@ -67,15 +63,27 @@ def run_translator_only():
                 )
                 main_window_to_run = None
 
-            if main_window_to_run:
-                main_window_to_run.show()
-                exit_code = app.exec()
-                if exit_code != app_main.EXIT_CODE_REBOOT:
-                    break
-            else:
+            if not main_window_to_run:
+                break
+
+            main_window_to_run.show()
+            exit_code = app.exec()
+
+            # Перед возможным пересозданием окна (EXIT_CODE_REBOOT) скрываем и
+            # уничтожаем старое окно, иначе на каждом возврате в меню оно
+            # остаётся живым и видимым (см. аналогичный цикл в main.py).
+            try:
+                main_window_to_run.hide()
+                main_window_to_run.deleteLater()
+            except Exception:
+                pass
+
+            if exit_code != app_main.EXIT_CODE_REBOOT:
                 break
     finally:
         print("[INFO] Translator-only application is shutting down.")
+        if hasattr(app, "opds_manager") and app.opds_manager.is_running():
+            app.opds_manager.stop()
         if hasattr(app, "proxy_controller"):
             app.proxy_controller.shutdown()
         if hasattr(app, "engine_thread") and app.engine_thread.isRunning():

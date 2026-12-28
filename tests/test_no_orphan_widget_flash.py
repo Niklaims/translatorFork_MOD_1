@@ -61,6 +61,10 @@ class OrphanWidgetFlashTests(unittest.TestCase):
 
     def tearDown(self):
         self.settings.flush()
+        # Не оставляем общий QApplication со ссылкой на временный
+        # SettingsManager: следующие тесты увидят чужое состояние UI.
+        self.app.settings_manager = None
+        self.app.get_settings_manager = None
         try:
             os.unlink(self.settings_file.name)
         except FileNotFoundError:

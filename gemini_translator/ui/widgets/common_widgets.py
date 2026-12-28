@@ -1,7 +1,9 @@
 # gemini_translator/ui/widgets/common_widgets.py
 
 from PyQt6 import QtCore, QtGui
-from PyQt6.QtWidgets import QSpinBox, QDoubleSpinBox, QComboBox
+from PyQt6.QtWidgets import (
+    QComboBox, QDoubleSpinBox, QSpinBox, QStyle, QStyleOptionComboBox,
+)
 
 
 # --- БАЗОВЫЙ КЛАСС С НОВОЙ ЛОГИКОЙ ---
@@ -83,3 +85,49 @@ class NoScrollComboBox(HoverControlMixin, QComboBox):
             super().wheelEvent(event)
         else:
             event.ignore()
+
+
+class ElidingComboBox(NoScrollComboBox):
+    """
+    QComboBox, который обрезает длинный текст текущего элемента многоточием
+    (например, длинные имена файлов в колонке «Файл перевода»). Штатный
+    QComboBox просто обрезает текст по краю без многоточия; полный текст
+    доступен через tooltip.
+    """
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+
+        # Доступная ширина поля с текстом (без кнопки раскрытия списка)
+        text_rect = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox,
+            option,
+            QStyle.SubControl.SC_ComboBoxEditField,
+            self,
+        )
+
+        # Текст рисуется ПОСЛЕ иконки внутри edit-поля: вычитаем её ширину,
+        # иначе хвост текста вместе с многоточием упирается в правый край
+        # и режется без следа (элидирование «не видно»).
+        icon_width = 0
+        if not option.currentIcon.isNull():
+            icon_size = getattr(option, "currentIconSize", option.iconSize)
+            icon_width = icon_size.width() + 8  # иконка + отступ до текста
+
+        available = max(1, text_rect.width() - icon_width)
+        elided = self.fontMetrics().elidedText(
+            self.currentText(),
+            QtCore.Qt.TextElideMode.ElideRight,
+            available,
+        )
+        option.currentText = elided
+
+        # Рисуем так же, как рисует штатный QComboBox.paintEvent
+        self.style().drawComplexControl(
+            QStyle.ComplexControl.CC_ComboBox, option, painter, self
+        )
+        self.style().drawControl(
+            QStyle.ControlElement.CE_ComboBoxLabel, option, painter, self
+        )

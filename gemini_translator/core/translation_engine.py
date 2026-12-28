@@ -1,23 +1,17 @@
 # gemini_translator/core/translation_engine.py
 
-import os
 import re
 import time
 import traceback
 import uuid
-import zipfile
-import threading
 
 from PyQt6 import QtWidgets, QtCore 
-from PyQt6.QtCore import QObject, pyqtSignal, QThread, pyqtSlot
-from PyQt6.QtWidgets import QMessageBox
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED, CancelledError
+from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
+from concurrent.futures import ThreadPoolExecutor
 
 from ..api import config as api_config
-from ..core.task_manager import ChapterQueueManager
 from ..core.worker import UniversalWorker
 from ..core.async_worker_runtime import AsyncWorkerRuntime
-from ..utils.project_manager import TranslationProjectManager
 from ..api.managers import ApiKeyManager
 from ..core.chunk_assembler import ChunkAssembler
 from ..utils.power_inhibitor import PREVENT_SLEEP_SETTING_KEY, PowerInhibitor
@@ -421,7 +415,7 @@ class TranslationEngine(EventBusMixin, QObject):
                     if not was_exhausted:
                         payload = {
                             "type": "temporary_pause",
-                            "exception": original_exception or Exception(f"Strategic rotation due to RPM.")
+                            "exception": original_exception or Exception("Strategic rotation due to RPM.")
                         }
                         self._handle_fatal_error(worker_id, payload, worker_session=event_session)
                 
@@ -743,8 +737,20 @@ class TranslationEngine(EventBusMixin, QObject):
         model_config = settings.get('model_config', {})
         settings['model_id'] = model_config.get('id')
         
-        # Валидация метаданных модели
-        if not model_config.get('context_length') or not model_config.get('max_output_tokens'):
+        # Валидация метаданных модели. MCP-сессии используют виртуальный ключ
+        # "__mcp_client_session__" и модель MCP-клиента, у которой нет полей
+        # context_length/max_output_tokens — проверка для них бессмысленна и
+        # ломала старт (см. test_translation_engine_mcp_mode.py). Глоссарная
+        # сессия (glossary_generation) чанкинг не использует, поэтому лишний
+        # жёсткий гейт до проверки состава очереди не должен её блокировать.
+        if (
+            not self._is_mcp_session()
+            and str(settings.get('session_kind') or '').strip() != 'glossary_generation'
+            and (
+                not model_config.get('context_length')
+                or not model_config.get('max_output_tokens')
+            )
+        ):
             self._end_session("У выбранной модели нет данных о context_length или max_output_tokens. Укажите их вручную в настройках провайдера (кнопка ℹ️).")
             return
 
@@ -1302,7 +1308,7 @@ class TranslationEngine(EventBusMixin, QObject):
 
         try:
             future.result() 
-        except Exception as e:
+        except Exception:
             pass # Лог уже есть выше
 
         # ЗАЩИТА ОТ ЗОМБИ:
@@ -1347,7 +1353,10 @@ class TranslationEngine(EventBusMixin, QObject):
 
         # Проверка сессии (откладываем на 0 мс, чтобы успели обработаться события fatal_error из очереди)
         def _deferred_session_check():
-            if not self.session_id:
+            # session_id — обычный Python-атрибут: vars() безопасен даже на
+            # частично сконструированном объекте (__new__ без __init__), где
+            # sip-доступ к отсутствующим атрибутам QObject бросает RuntimeError.
+            if not vars(self).get('session_id'):
                 return
             if not self._try_launch_replacement():
                 self._check_if_session_finished()
