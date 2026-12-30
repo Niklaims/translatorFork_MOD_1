@@ -20,7 +20,7 @@ def test_python_and_numeric_dependency_contract_is_consistent():
 
     assert 'target-version = "py311"' in (ROOT / "pyproject.toml").read_text()
     assert 'python-version: "3.11"' in (ROOT / ".github/workflows/tests.yml").read_text()
-    assert 'python-version: "3.11"' in (ROOT / ".github/workflows/release.yml").read_text()
+    assert not (ROOT / ".github/workflows/release.yml").exists()
 
 
 def test_qa_prompt_resources_are_collected_by_both_builds():
