@@ -53,6 +53,10 @@ translatorFork_MOD.zip
 translatorFork_MOD-v*.zip
 translatorFork_MOD-source-*.zip
 
+# Release notes are not part of the repository
+RELEASE_NOTES_v*.md
+docs/release_notes/
+
 # Temporary local files
 _tmp_*
 

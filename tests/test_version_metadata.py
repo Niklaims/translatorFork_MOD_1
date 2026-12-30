@@ -2,13 +2,6 @@ from pathlib import Path
 import importlib.util
 
 
-def _version_tuple(value: str) -> tuple[int, ...]:
-    if value.strip().lower() == "dev":
-        return (999, 999, 999)
-    base = value.strip().removeprefix("v").split("-", 1)[0]
-    return tuple(int(part) for part in base.split("."))
-
-
 def test_main_uses_shared_app_version():
     import gemini_translator
     from gemini_translator.version import APP_VERSION, __version__
@@ -24,13 +17,8 @@ def test_main_uses_shared_app_version():
     assert main.APP_VERSION == APP_VERSION
 
 
-def test_app_version_is_not_older_than_latest_release_notes():
-    from gemini_translator.version import __version__
+def test_release_notes_files_do_not_exist():
+    root = Path(__file__).resolve().parents[1]
 
-    release_versions = [
-        _version_tuple(path.stem.removeprefix("RELEASE_NOTES_"))
-        for path in Path(__file__).resolve().parents[1].glob("RELEASE_NOTES_v*.md")
-    ]
-
-    assert release_versions
-    assert _version_tuple(__version__) >= max(release_versions)
+    assert list(root.glob("RELEASE_NOTES_v*.md")) == []
+    assert not (root / "docs" / "release_notes").exists()

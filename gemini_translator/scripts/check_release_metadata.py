@@ -9,27 +9,7 @@ from pathlib import Path
 from gemini_translator.version import APP_VERSION, __version__
 
 
-RELEASE_NOTES_PATTERN = re.compile(r"^RELEASE_NOTES_v(?P<version>\d+\.\d+\.\d+)\.md$")
 RELEASE_VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
-
-
-def _version_tuple(value: str) -> tuple[int, ...]:
-    if value.strip().lower() == "dev":
-        return (999, 999, 999)
-    base_version = str(value).strip().removeprefix("v").split("-", 1)[0]
-    parts = base_version.split(".")
-    if len(parts) != 3:
-        raise ValueError(f"Expected semantic version with three parts, got: {value!r}")
-    return tuple(int(part) for part in parts)
-
-
-def _release_note_versions(project_root: Path) -> list[tuple[int, ...]]:
-    versions = []
-    for path in project_root.glob("RELEASE_NOTES_v*.md"):
-        match = RELEASE_NOTES_PATTERN.match(path.name)
-        if match:
-            versions.append(_version_tuple(match.group("version")))
-    return sorted(versions)
 
 
 def _is_release_mode_env_enabled() -> bool:
@@ -42,7 +22,6 @@ def _is_release_mode_env_enabled() -> bool:
 
 
 def check_release_metadata(project_root: Path | None = None, *, release: bool = False) -> list[str]:
-    root = project_root or Path(__file__).resolve().parents[2]
     errors = []
 
     if APP_VERSION != f"V {__version__}":
@@ -51,28 +30,10 @@ def check_release_metadata(project_root: Path | None = None, *, release: bool = 
         )
 
     release_version = RELEASE_VERSION_PATTERN.fullmatch(str(__version__).strip()) is not None
-    current_version = _version_tuple(__version__)
-
-    release_versions = _release_note_versions(root)
-    if not release_versions:
-        errors.append("No RELEASE_NOTES_v*.md files found.")
-        return errors
-
-    latest_release_version = max(release_versions)
-    if current_version < latest_release_version:
-        latest = ".".join(str(part) for part in latest_release_version)
+    if release and not release_version:
         errors.append(
-            f"Application version {__version__!r} is older than latest release notes v{latest}."
+            f"Release mode requires a final semantic version, got {__version__!r}."
         )
-
-    if release:
-        if not release_version:
-            errors.append(
-                f"Release mode requires a final semantic version, got {__version__!r}."
-            )
-        if current_version not in release_versions:
-            current = ".".join(str(part) for part in current_version)
-            errors.append(f"Missing release notes for release version v{current}.")
 
     return errors
 
@@ -82,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--release",
         action="store_true",
-        help="Enable strict release checks: final semver and matching release notes.",
+        help="Enable strict release checks: require a final semantic version.",
     )
     args = parser.parse_args(argv)
 
